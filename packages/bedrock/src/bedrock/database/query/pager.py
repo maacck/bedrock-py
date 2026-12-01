@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.base import ExecutableOption
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.selectable import Join
 from sqlalchemy.sql.sqltypes import NullType
 from sqlalchemy.sql.visitors import iterate as sql_iterate
 
@@ -40,7 +41,7 @@ from .ast import (
     QuerySpec,
     SortDirection,
 )
-from .compiler import _normalize_scalar_value
+from .compiler import _normalize_scalar_value, compile_order_item, session_dialect_name
 from .policy import QueryPolicy, ResolvedField, ResolvedModelPolicy, _infer_from_sql_type
 
 _CURSOR_COL_PREFIX = "__bedrock_cursor_"
@@ -421,6 +422,7 @@ class _CursorSortKey:
     nulls: NullsOrder | None
     field: ResolvedField | None
     nulls_first: bool
+    nullable: bool = True
 
 
 def _encode_cursor_scalar(value: Any) -> Any:
@@ -446,7 +448,7 @@ def _decode_cursor_scalar(raw: Any, key: _CursorSortKey) -> Any:
     """Decode and validate a single scalar value extracted from a cursor token."""
     field = key.field
     if raw is None:
-        if field is not None and not field.nullable:
+        if not key.nullable:
             raise InvalidCursorError(f"Cursor value for non-nullable sort key `{key.name}` cannot be null.")
         return None
 
@@ -548,7 +550,6 @@ def _decode_cursor_token(token: str, keys: Sequence[_CursorSortKey], fingerprint
 def _keyset_strict_after(key: _CursorSortKey, val: Any) -> ColumnElement[bool]:
     """Build the strict ``>``/``<`` predicate for one sort key with NULL and boolean ordering."""
     expr = key.expr
-    nullable = key.field is None or key.field.nullable
 
     if val is None:
         return expr.is_not(None) if key.nulls_first else false()
@@ -561,7 +562,7 @@ def _keyset_strict_after(key: _CursorSortKey, val: Any) -> ColumnElement[bool]:
     else:
         cmp_clause = expr > val if key.direction == "asc" else expr < val
 
-    if nullable and not key.nulls_first:
+    if key.nullable and not key.nulls_first:
         return or_(cmp_clause, expr.is_(None))
     return cmp_clause
 
@@ -573,6 +574,50 @@ def _keyset_equal(key: _CursorSortKey, val: Any) -> ColumnElement[bool]:
     if isinstance(val, bool):
         return key.expr.is_(val)
     return key.expr == val
+
+
+def _collect_leaf_froms(from_obj: Any, out: set[Any]) -> None:
+    """Collect deannotated leaf selectables underneath *from_obj*."""
+    if isinstance(from_obj, Join):
+        _collect_leaf_froms(from_obj.left, out)
+        _collect_leaf_froms(from_obj.right, out)
+    else:
+        out.add(from_obj._deannotate() if hasattr(from_obj, "_deannotate") else from_obj)
+
+
+def _collect_outer_joined_froms(stmt: Select[Any]) -> set[Any]:
+    """Return all leaf selectables appearing on a nullable side of an ``OUTER JOIN``."""
+    nullable_froms: set[Any] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Join):
+            if node.full:
+                _collect_leaf_froms(node.left, nullable_froms)
+                _collect_leaf_froms(node.right, nullable_froms)
+            elif node.isouter:
+                _collect_leaf_froms(node.right, nullable_froms)
+                _walk(node.left)
+            else:
+                _walk(node.left)
+                _walk(node.right)
+
+    for from_obj in stmt.get_final_froms():
+        _walk(from_obj)
+    return nullable_froms
+
+
+def _expr_is_outer_nullable(expr: Any, outer_froms: set[Any]) -> bool:
+    """Return ``True`` when *expr* references any selectable on the nullable side of an ``OUTER JOIN``."""
+    if not outer_froms:
+        return False
+    target = expr.__clause_element__() if hasattr(expr, "__clause_element__") else expr
+    for element in sql_iterate(target):
+        table = getattr(element, "table", None)
+        if table is not None:
+            deannotated = table._deannotate() if hasattr(table, "_deannotate") else table
+            if table in outer_froms or deannotated in outer_froms:
+                return True
+    return False
 
 
 def _has_aggregate_projection(stmt: Select[Any]) -> bool:
@@ -590,7 +635,9 @@ def _infer_sort_expression_field(name: str, expr: Any) -> ResolvedField | None:
     if sql_type is None or isinstance(sql_type, NullType):
         return None
     try:
-        scalar_kind, ops, dt_tz, enum_vals, enum_cls = _infer_from_sql_type(sql_type, allow_raw_like=False)
+        scalar_kind, ops, dt_tz, enum_vals, enum_cls, uuid_as_uuid = _infer_from_sql_type(
+            sql_type, allow_raw_like=False
+        )
     except BadFilterFormatError:
         return None
     return ResolvedField(
@@ -605,16 +652,8 @@ def _infer_sort_expression_field(name: str, expr: Any) -> ResolvedField | None:
         datetime_timezone=dt_tz,
         enum_values=enum_vals,
         enum_type=enum_cls,
+        uuid_as_uuid=uuid_as_uuid,
     )
-
-
-def _session_dialect_name(session: Session | AsyncSession) -> str | None:
-    """Extract the SQLAlchemy dialect name from a sync or async session if bound."""
-    try:
-        bind = session.sync_session.get_bind() if isinstance(session, AsyncSession) else session.get_bind()
-    except Exception:
-        return None
-    return getattr(getattr(bind, "dialect", None), "name", None)
 
 
 def _build_keyset_where(keys: Sequence[_CursorSortKey], values: Sequence[Any]) -> ColumnElement[bool]:
@@ -735,6 +774,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
             )
 
         resolved = ctx.resolved
+        outer_froms = _collect_outer_joined_froms(stmt)
         keys: list[_CursorSortKey] = []
         seen: set[str] = set()
 
@@ -745,7 +785,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
             field_meta = resolved.fields.get(item.field)
             if field_meta is None or field_meta.expression is not expr:
                 field_meta = _infer_sort_expression_field(item.field, expr)
-            nullable = field_meta is None or field_meta.nullable
+            nullable = (field_meta is None or field_meta.nullable) or _expr_is_outer_nullable(expr, outer_froms)
             nulls_first = item.nulls == "first" if item.nulls is not None else False
             effective_nulls: NullsOrder | None = item.nulls
             if nullable and effective_nulls is None:
@@ -758,6 +798,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
                     nulls=effective_nulls,
                     field=field_meta,
                     nulls_first=nulls_first,
+                    nullable=nullable,
                 )
             )
             seen.add(item.field)
@@ -768,38 +809,58 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
         is_single_model_table = len(froms) == 1 and (froms[0] is model_table or sole_from is model_table)
 
         if self.unique_keys is not None:
-            tie_breaker_names: tuple[str, ...] = self.unique_keys
+            for key_name in self.unique_keys:
+                if key_name in seen:
+                    continue
+                expr = resolved.sortable_expressions.get(key_name)
+                if expr is None:
+                    raise BadFilterFormatError(
+                        f"Cursor unique key `{key_name}` is not a sortable field on {resolved.model.__name__}."
+                    )
+                field_meta = resolved.fields.get(key_name)
+                if field_meta is None or field_meta.expression is not expr:
+                    field_meta = _infer_sort_expression_field(key_name, expr)
+                nullable = (field_meta is None or field_meta.nullable) or _expr_is_outer_nullable(expr, outer_froms)
+                keys.append(
+                    _CursorSortKey(
+                        name=key_name,
+                        expr=expr,
+                        direction="asc",
+                        nulls="last" if nullable else None,
+                        field=field_meta,
+                        nulls_first=False,
+                        nullable=nullable,
+                    )
+                )
+                seen.add(key_name)
         elif is_single_model_table:
-            tie_breaker_names = resolved.primary_key_order
+            # Resolve automatic PK tie-breakers from mapped primary-key columns directly
+            # so `QueryPolicy.sort_expressions` overrides or `sortable=False` on a PK name
+            # can never replace or drop the real uniqueness guarantee.
+            for pk_name in resolved.primary_key_order:
+                pk_field = resolved.fields.get(pk_name)
+                if pk_field is None:
+                    raise BadFilterFormatError(
+                        f"Cursor primary key `{pk_name}` is not mapped on {resolved.model.__name__}."
+                    )
+                if any(k.expr is pk_field.expression for k in keys):
+                    continue
+                keys.append(
+                    _CursorSortKey(
+                        name=pk_name,
+                        expr=pk_field.expression,
+                        direction="asc",
+                        nulls="last" if pk_field.nullable else None,
+                        field=pk_field,
+                        nulls_first=False,
+                        nullable=pk_field.nullable,
+                    )
+                )
         else:
             raise BadFilterFormatError(
                 "CursorPager requires explicit `unique_keys` for multi-table or joined queries; "
                 "pass `CursorPager(unique_keys=[...])` or use PagePager/LimitOffsetPager."
             )
-
-        for key_name in tie_breaker_names:
-            if key_name in seen:
-                continue
-            expr = resolved.sortable_expressions.get(key_name)
-            if expr is None:
-                raise BadFilterFormatError(
-                    f"Cursor unique key `{key_name}` is not a sortable field on {resolved.model.__name__}."
-                )
-            field_meta = resolved.fields.get(key_name)
-            if field_meta is None or field_meta.expression is not expr:
-                field_meta = _infer_sort_expression_field(key_name, expr)
-            nullable = field_meta is None or field_meta.nullable
-            keys.append(
-                _CursorSortKey(
-                    name=key_name,
-                    expr=expr,
-                    direction="asc",
-                    nulls="last" if nullable else None,
-                    field=field_meta,
-                    nulls_first=False,
-                )
-            )
-            seen.add(key_name)
 
         if not keys:
             raise BadFilterFormatError(
@@ -814,21 +875,15 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
         dialect_name: str | None = None,
     ) -> list[ColumnElement[Any]]:
         clauses: list[ColumnElement[Any]] = []
-        emulate_nulls = dialect_name in ("mysql", "mariadb")
         for key in keys:
-            ordered = key.expr.desc() if key.direction == "desc" else key.expr.asc()
-            if emulate_nulls and key.nulls is not None:
-                if key.nulls == "first":
-                    clauses.append(key.expr.is_not(None).asc())
-                else:
-                    clauses.append(key.expr.is_(None).asc())
-                clauses.append(ordered)
-            else:
-                if key.nulls == "first":
-                    ordered = ordered.nulls_first()
-                elif key.nulls == "last":
-                    ordered = ordered.nulls_last()
-                clauses.append(ordered)
+            clauses.extend(
+                compile_order_item(
+                    key.expr,
+                    direction=key.direction,
+                    nulls=key.nulls,
+                    dialect_name=dialect_name,
+                )
+            )
         return clauses
 
     def _prepare_statement(
@@ -934,7 +989,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
 
     def paginate[T](self, session: Session, ctx: PaginationContext[T, CursorParams]) -> PageResult[T]:
         """Execute forward keyset cursor pagination synchronously."""
-        dialect_name = _session_dialect_name(session)
+        dialect_name = session_dialect_name(session, mapper=ctx.resolved.model)
         data_stmt, keys, fingerprint = self._prepare_statement(
             ctx.filtered_stmt,
             ctx,
@@ -968,7 +1023,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
 
     async def apaginate[T](self, session: AsyncSession, ctx: PaginationContext[T, CursorParams]) -> PageResult[T]:
         """Execute forward keyset cursor pagination asynchronously."""
-        dialect_name = _session_dialect_name(session)
+        dialect_name = session_dialect_name(session, mapper=ctx.resolved.model)
         data_stmt, keys, fingerprint = self._prepare_statement(
             ctx.filtered_stmt,
             ctx,

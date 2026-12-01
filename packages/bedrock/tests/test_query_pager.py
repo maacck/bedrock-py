@@ -1138,3 +1138,221 @@ class TestCustomExternalPager:
         assert '"page"' in result_schema
         assert '"offset"' in result_schema
         assert '"next_cursor"' in result_schema
+
+    def test_cursor_automatic_pk_tie_breaker_ignores_sort_expression_overrides_and_non_sortable_pk(
+        self, pager_sync_session
+    ):
+        # PagerEvent timestamps: id=5 (earlier_ts), ids 1, 2, 3 (same_ts), id=4 (later_ts).
+        override_policy = QueryPolicy(sort_expressions={"id": PagerEvent.created_at})
+        schema = compile_query_schema(PagerEvent, policy=override_policy, pager=CursorPager())
+
+        # 1. Even with empty sort, automatic tie-breaker must use real PagerEvent.id (not overridden created_at).
+        ids_default: list[int] = []
+        cursor = None
+        while True:
+            page = schema.paginate(pager_sync_session, {"pagination": {"cursor": cursor, "limit": 1}})
+            ids_default.extend(e.id for e in page.items)
+            if not page.page_info.has_more:
+                break
+            cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+        assert ids_default == [1, 2, 3, 4, 5]
+
+        # 2. When client sorts by overridden "id" (which maps to duplicate created_at), real PagerEvent.id
+        #    must still be appended as tie-breaker so rows with identical created_at are never skipped.
+        ids_sorted_by_override: list[int] = []
+        cursor = None
+        while True:
+            page = schema.paginate(
+                pager_sync_session,
+                {
+                    "sort": [{"field": "id", "direction": "desc"}],
+                    "pagination": {"cursor": cursor, "limit": 1},
+                },
+            )
+            ids_sorted_by_override.extend(e.id for e in page.items)
+            if not page.page_info.has_more:
+                break
+            cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+        assert ids_sorted_by_override == [4, 1, 2, 3, 5]
+
+        # 3. Automatic PK tie-breaker still works when client sorting on PK is disabled via FieldPolicy.
+        non_sortable_pk_policy = QueryPolicy(fields={"id": FieldPolicy(sortable=False)})
+        schema_no_pk_sort = compile_query_schema(PagerEvent, policy=non_sortable_pk_policy, pager=CursorPager())
+        ids_no_pk_sort: list[int] = []
+        cursor = None
+        while True:
+            page = schema_no_pk_sort.paginate(
+                pager_sync_session,
+                {
+                    "sort": [{"field": "created_at", "direction": "asc"}],
+                    "pagination": {"cursor": cursor, "limit": 1},
+                },
+            )
+            ids_no_pk_sort.extend(e.id for e in page.items)
+            if not page.page_info.has_more:
+                break
+            cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+        assert ids_no_pk_sort == [5, 1, 2, 3, 4]
+
+    def test_uuid_as_uuid_false_filters_and_cursor_pagination(self):
+        from sqlalchemy.orm import DeclarativeBase
+
+        class StrUuidBase(DeclarativeBase):
+            pass
+
+        class StrUuidRecord(StrUuidBase):
+            __tablename__ = "str_uuid_records"
+            __filterable_fields__ = ["ref_id", "label"]
+
+            id = Column(Uuid(as_uuid=False), primary_key=True)
+            ref_id = Column(Uuid(as_uuid=False), nullable=False)
+            label = Column(String(40), nullable=False)
+
+        engine = create_engine("sqlite:///:memory:")
+        StrUuidBase.metadata.create_all(engine)
+
+        u1 = "00000000-0000-0000-0000-000000000001"
+        u2 = "00000000-0000-0000-0000-000000000002"
+        u3 = "00000000-0000-0000-0000-000000000003"
+        ref_a = "11111111-1111-1111-1111-111111111111"
+        ref_b = "22222222-2222-2222-2222-222222222222"
+
+        with Session(engine) as session:
+            session.add_all(
+                [
+                    StrUuidRecord(id=u1, ref_id=ref_a, label="one"),
+                    StrUuidRecord(id=u2, ref_id=ref_a, label="two"),
+                    StrUuidRecord(id=u3, ref_id=ref_b, label="three"),
+                ]
+            )
+            session.commit()
+
+            schema = compile_query_schema(StrUuidRecord, pager=CursorPager())
+
+            # Filter eq / ne / in on Uuid(as_uuid=False) columns must bind str, not UUID object.
+            eq_rows = schema.search(session, {"filter": {"field": "ref_id", "op": "eq", "value": ref_a}})
+            assert sorted(r.id for r in eq_rows) == [u1, u2]
+
+            in_rows = schema.search(session, {"filter": {"field": "id", "op": "in", "value": [u1, u3]}})
+            assert sorted(r.id for r in in_rows) == [u1, u3]
+
+            # Cursor pagination over string-valued UUID PK advances across every page cleanly.
+            seen_ids: list[str] = []
+            cursor = None
+            while True:
+                page = schema.paginate(session, {"pagination": {"cursor": cursor, "limit": 1}})
+                seen_ids.extend(r.id for r in page.items)
+                if not page.page_info.has_more:
+                    break
+                cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+            assert seen_ids == [u1, u2, u3]
+
+            # Custom sort_expression pointing to Uuid(as_uuid=False) column also works with cursor pagination.
+            expr_schema = compile_query_schema(
+                StrUuidRecord,
+                policy=QueryPolicy(sort_expressions={"ref_alias": StrUuidRecord.ref_id}),
+                pager=CursorPager(),
+            )
+            seen_by_ref: list[str] = []
+            cursor = None
+            while True:
+                page = expr_schema.paginate(
+                    session,
+                    {
+                        "sort": [{"field": "ref_alias", "direction": "desc"}],
+                        "pagination": {"cursor": cursor, "limit": 1},
+                    },
+                )
+                seen_by_ref.extend(r.id for r in page.items)
+                if not page.page_info.has_more:
+                    break
+                cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+            assert seen_by_ref == [u3, u1, u2]
+
+        StrUuidBase.registry.dispose()
+        engine.dispose()
+
+    def test_cursor_left_outer_join_non_nullable_right_column_handles_unmatched_nulls(self):
+        from sqlalchemy.orm import DeclarativeBase, aliased
+
+        class OuterBase(DeclarativeBase):
+            pass
+
+        class OuterChild(OuterBase):
+            __tablename__ = "outer_children"
+            id = Column(Integer, primary_key=True)
+            rank = Column(Integer, nullable=False)  # NOT NULL on child table, but NULL on unmatched LEFT OUTER JOIN
+
+        class OuterParent(OuterBase):
+            __tablename__ = "outer_parents"
+            __filterable_fields__ = ["code"]
+            id = Column(Integer, primary_key=True)
+            code = Column(String(20), nullable=False)
+            child_id = Column(Integer, ForeignKey("outer_children.id"), nullable=True)
+
+        engine = create_engine("sqlite:///:memory:")
+        OuterBase.metadata.create_all(engine)
+
+        with Session(engine) as session:
+            session.add_all(
+                [
+                    OuterChild(id=10, rank=20),
+                    OuterChild(id=11, rank=10),
+                    OuterParent(id=1, code="P1", child_id=10),  # rank=20
+                    OuterParent(id=2, code="P2", child_id=None),  # rank=NULL
+                    OuterParent(id=3, code="P3", child_id=11),  # rank=10
+                    OuterParent(id=4, code="P4", child_id=None),  # rank=NULL
+                ]
+            )
+            session.commit()
+
+            child_alias = aliased(OuterChild)
+            stmt = select(
+                OuterParent.id.label("id"),
+                OuterParent.code.label("code"),
+                child_alias.rank.label("child_rank"),
+            ).outerjoin(child_alias, OuterParent.child_id == child_alias.id)
+
+            policy = QueryPolicy(
+                extra_fields={"child_rank": FieldPolicy(column=child_alias.rank, filterable=True, sortable=True)}
+            )
+            schema = compile_query_schema(OuterParent, policy=policy, pager=CursorPager(unique_keys=["id"]))
+
+            # 1. Explicit nulls="last" (and default nulls_first=False): non-nulls first, then both unmatched NULL rows.
+            seen_last: list[tuple[int, int | None]] = []
+            cursor = None
+            while True:
+                page = schema.paginate_select(
+                    session,
+                    stmt,
+                    {
+                        "sort": [{"field": "child_rank", "direction": "asc", "nulls": "last"}],
+                        "pagination": {"cursor": cursor, "limit": 1},
+                    },
+                )
+                seen_last.extend((row["id"], row["child_rank"]) for row in page.items)
+                if not page.page_info.has_more:
+                    break
+                cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+            assert seen_last == [(3, 10), (1, 20), (2, None), (4, None)]
+
+            # 2. Explicit nulls="first": both unmatched NULL rows first (testing NULL -> NULL and NULL -> non-null cursors).
+            seen_first: list[tuple[int, int | None]] = []
+            cursor = None
+            while True:
+                page = schema.paginate_select(
+                    session,
+                    stmt,
+                    {
+                        "sort": [{"field": "child_rank", "direction": "desc", "nulls": "first"}],
+                        "pagination": {"cursor": cursor, "limit": 1},
+                    },
+                )
+                seen_first.extend((row["id"], row["child_rank"]) for row in page.items)
+                if not page.page_info.has_more:
+                    break
+                cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
+            assert seen_first == [(2, None), (4, None), (1, 20), (3, 10)]
+
+        OuterBase.registry.dispose()
+        engine.dispose()
