@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **S3 storage backend**: `S3StorageSettings` gains `path_prefix` (all objects live under it; `list`, keys and URLs stay prefix-transparent to callers), `addressing_style` (`auto` / `path` / `virtual`), and `signature_version` (`s3v4` default, `s3`). Defaults preserve existing behavior.
+
+## [0.4.2] - 2026-11-28
+
+### Added
+
 - **JSON Schema-driven SQLAlchemy 2.0 query builder (`bedrock.database`)**: `compile_query_schema(model, *, policy=None, pager=None)` returns a memory-light `QuerySchema[M]` that exports model-scoped Draft 2020-12 JSON Schemas (`json_schema()`, `filter_json_schema()`), validates untrusted JSON payloads into typed `QuerySpec` / `FilterNode` ASTs with iterative depth/node/relation-hop safety budgets and SEC-01 hidden-vs-missing error redaction (`reveal_allowed_fields=False` by default), and integrates natively with Pydantic v2 and FastAPI OpenAPI via `Annotated[QuerySpec, schema]` and `Annotated[FilterNode, schema]`.
 - Three orthogonal sync and async query execution pairs exported from `bedrock.database` (and as methods on `QuerySchema[M]`):
   - `search_models` / `asearch_models` (`list[M]`) and `paginate_models` / `apaginate_models` (`PageResult[M]`) for ORM entity listing with explicit `options` and `base_select` (no automatic joins, automatic eager loads, or entity `group_by`).

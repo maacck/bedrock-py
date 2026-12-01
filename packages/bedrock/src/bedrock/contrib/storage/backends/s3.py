@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 from urllib.parse import parse_qsl
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -84,6 +84,12 @@ class S3StorageSettings(BaseSettings):
     #: CDN origin (e.g. "https://cdn.example.com") for access/preview URL host
     #: rewriting; see StorageService.configure.
     cdn_base_url: str | None = None
+    #: Key prefix every object lives under (e.g. "media/prod"); keys seen by callers exclude it.
+    path_prefix: str = ""
+    #: ``virtual`` needs a DNS-compatible bucket name; ``auto`` lets boto3 choose.
+    addressing_style: Literal["auto", "path", "virtual"] = "auto"
+    #: ``s3v4`` for AWS and most compatible endpoints; ``s3`` (SigV2) only for legacy ones.
+    signature_version: Literal["s3v4", "s3"] = "s3v4"
 
 
 class S3Backend(StorageBackend):
@@ -110,17 +116,26 @@ class S3Backend(StorageBackend):
             aws_secret_access_key=self._settings.secret_access_key,
             aws_session_token=self._settings.session_token,
             endpoint_url=self._settings.endpoint_url,
-            # Explicit SigV4 keeps presigned URLs deterministic (X-Amz-Expires=...) and
+            # SigV4 by default keeps presigned URLs deterministic (X-Amz-Expires=...) and
             # is required by most S3-compatible endpoints (MinIO, etc.).
-            config=Config(signature_version="s3v4"),
+            config=Config(
+                signature_version=self._settings.signature_version,
+                s3={"addressing_style": self._settings.addressing_style},
+            ),
         )
         self._client.meta.events.register("before-sign.s3", _inject_presign_headers)
         self._bucket = self._settings.bucket_name
+        stripped = self._settings.path_prefix.strip("/")
+        self._prefix = f"{stripped}/" if stripped else ""
 
     @property
     def settings(self) -> S3StorageSettings:
         """Return the settings used to configure this backend."""
         return self._settings
+
+    def _key(self, storage_key: str) -> str:
+        """Map a caller-visible key to the physical object key."""
+        return f"{self._prefix}{storage_key}"
 
     @staticmethod
     def _is_not_found(exc: Exception) -> bool:
@@ -167,12 +182,14 @@ class S3Backend(StorageBackend):
             kwargs["ACL"] = resolved_acl
         try:
             if isinstance(data, bytes):
-                response = self._client.put_object(Bucket=self._bucket, Key=storage_key, Body=data, **kwargs)
+                response = self._client.put_object(Bucket=self._bucket, Key=self._key(storage_key), Body=data, **kwargs)
             elif isinstance(data, Path):
                 with data.open("rb") as fh:
-                    response = self._client.put_object(Bucket=self._bucket, Key=storage_key, Body=fh, **kwargs)
+                    response = self._client.put_object(
+                        Bucket=self._bucket, Key=self._key(storage_key), Body=fh, **kwargs
+                    )
             else:
-                response = self._client.put_object(Bucket=self._bucket, Key=storage_key, Body=data, **kwargs)
+                response = self._client.put_object(Bucket=self._bucket, Key=self._key(storage_key), Body=data, **kwargs)
         except self._client.exceptions.ClientError as exc:
             raise StorageUploadError(msg=f"Failed to upload '{storage_key}': {exc}") from exc
         obj = self.head(storage_key)
@@ -184,7 +201,7 @@ class S3Backend(StorageBackend):
 
     def download(self, storage_key: str) -> bytes:
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=storage_key)
+            response = self._client.get_object(Bucket=self._bucket, Key=self._key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError(msg=f"Object '{storage_key}' does not exist.") from exc
@@ -193,7 +210,7 @@ class S3Backend(StorageBackend):
 
     def stream(self, storage_key: str, chunk_size: int = 1_048_576) -> Iterable[bytes]:
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=storage_key)
+            response = self._client.get_object(Bucket=self._bucket, Key=self._key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError(msg=f"Object '{storage_key}' does not exist.") from exc
@@ -208,8 +225,8 @@ class S3Backend(StorageBackend):
         try:
             self._client.copy_object(
                 Bucket=self._bucket,
-                Key=dest_storage_key,
-                CopySource={"Bucket": self._bucket, "Key": storage_key},
+                Key=self._key(dest_storage_key),
+                CopySource={"Bucket": self._bucket, "Key": self._key(storage_key)},
             )
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
@@ -231,8 +248,9 @@ class S3Backend(StorageBackend):
         and S3's own interleaved lexicographic ordering.
         """
         kwargs: dict = {"Bucket": self._bucket, "Delimiter": "/"}
-        if prefix:
-            kwargs["Prefix"] = prefix
+        full_prefix = f"{self._prefix}{prefix or ''}"
+        if full_prefix:
+            kwargs["Prefix"] = full_prefix
         if limit is not None:
             kwargs["MaxKeys"] = limit
         if continuation_token:
@@ -243,14 +261,14 @@ class S3Backend(StorageBackend):
             raise StoragePermissionError(msg=f"Failed to list objects: {exc}") from exc
         entries = [
             StorageListEntry(
-                storage_key=entry["Key"],
+                storage_key=entry["Key"][len(self._prefix) :],
                 size=entry.get("Size"),
                 last_modified=entry.get("LastModified"),
             )
             for entry in response.get("Contents", [])
         ]
         entries.extend(
-            StorageListEntry(storage_key=prefix_entry["Prefix"], is_dir=True)
+            StorageListEntry(storage_key=prefix_entry["Prefix"][len(self._prefix) :], is_dir=True)
             for prefix_entry in response.get("CommonPrefixes", [])
         )
         entries.sort(key=lambda entry: entry.storage_key)
@@ -262,7 +280,7 @@ class S3Backend(StorageBackend):
 
     def head(self, storage_key: str) -> StorageObject | None:
         try:
-            response = self._client.head_object(Bucket=self._bucket, Key=storage_key)
+            response = self._client.head_object(Bucket=self._bucket, Key=self._key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 return None
@@ -284,7 +302,7 @@ class S3Backend(StorageBackend):
         exists = self.head(storage_key) is not None
         if not exists:
             return False
-        self._client.delete_object(Bucket=self._bucket, Key=storage_key)
+        self._client.delete_object(Bucket=self._bucket, Key=self._key(storage_key))
         return True
 
     def generate_presigned_url(
@@ -312,7 +330,7 @@ class S3Backend(StorageBackend):
         client_method = _METHOD_TO_CLIENT.get(method)
         if client_method is None:
             raise StorageError(msg=f"Unsupported presigned URL method '{method}'. Supported: GET, PUT.")
-        params: dict = {"Bucket": self._bucket, "Key": storage_key}
+        params: dict = {"Bucket": self._bucket, "Key": self._key(storage_key)}
         if mime_type is not None:
             params["ContentType"] = mime_type
         if content_length is not None:
@@ -355,7 +373,7 @@ class S3Backend(StorageBackend):
             return self._plain_url(storage_key)
         return self._client.generate_presigned_url(
             "get_object",
-            Params={"Bucket": self._bucket, "Key": storage_key},
+            Params={"Bucket": self._bucket, "Key": self._key(storage_key)},
             ExpiresIn=expires_in,
         )
 
@@ -373,16 +391,20 @@ class S3Backend(StorageBackend):
             "get_object",
             Params={
                 "Bucket": self._bucket,
-                "Key": storage_key,
+                "Key": self._key(storage_key),
                 "ResponseContentDisposition": "inline",
             },
             ExpiresIn=expires_in,
         )
 
     def _plain_url(self, storage_key: str) -> str:
-        """Unsigned path-style URL against the configured endpoint."""
+        """Unsigned URL against the configured endpoint, honoring ``addressing_style``."""
         endpoint = self._client.meta.endpoint_url.rstrip("/")
-        return f"{endpoint}/{self._bucket}/{storage_key}"
+        key = self._key(storage_key)
+        if self._settings.addressing_style == "virtual":
+            scheme, _, host = endpoint.partition("://")
+            return f"{scheme}://{self._bucket}.{host}/{key}"
+        return f"{endpoint}/{self._bucket}/{key}"
 
     def close(self) -> None:
         """Close the underlying boto3 client."""

@@ -85,6 +85,9 @@ storage.upload(
 | `STORAGE_S3_ENDPOINT_URL` | 未设置 | 自定义端点（MinIO 等） |
 | `STORAGE_S3_DEFAULT_ACL` | 未设置 | 桶级别的默认 canned ACL |
 | `STORAGE_S3_CDN_BASE_URL` | 未设置 | 用于访问/预览 URL host 重写的 CDN 源站 |
+| `STORAGE_S3_PATH_PREFIX` | `""` | 所有对象所在的 key 前缀（如 `media/prod`）；调用方的 key 不含该前缀 |
+| `STORAGE_S3_ADDRESSING_STYLE` | `"auto"` | `auto`、`path` 或 `virtual`（virtual-hosted 要求 bucket 名符合 DNS 规范） |
+| `STORAGE_S3_SIGNATURE_VERSION` | `"s3v4"` | `s3v4` 或 `s3`（旧版 SigV2） |
 
 支持的 canned ACL：`private`、`public-read`、`public-read-write`、`authenticated-read`、`aws-exec-read`、`bucket-owner-read`、`bucket-owner-full-control`。
 

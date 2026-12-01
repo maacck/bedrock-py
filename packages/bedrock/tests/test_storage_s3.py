@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import requests
@@ -106,6 +107,7 @@ def _configured_service(
     *,
     default_acl: str | None = None,
     cdn_base_url: str | None = None,
+    **overrides: Any,
 ) -> StorageService:
     """Build a fresh service + bucket against the moto server."""
     _reset_bucket(endpoint_url)
@@ -121,6 +123,7 @@ def _configured_service(
             secret_access_key=_AWS_SECRET_ACCESS_KEY,
             default_acl=default_acl,
             cdn_base_url=cdn_base_url,
+            **overrides,
         ),
     )
     return service
@@ -428,3 +431,82 @@ def test_invalid_default_acl_raises_at_configure() -> None:
         StorageService().configure(
             "s3", settings=S3StorageSettings(bucket_name="test-bucket", default_acl="not-an-acl")
         )
+
+
+def test_path_prefix_scopes_every_operation(moto_server: str) -> None:
+    """Objects live under path_prefix; callers never see it, and other prefixes stay invisible."""
+    import boto3
+
+    service = _configured_service(moto_server, path_prefix="/media/prod/")
+    try:
+        raw = boto3.client(
+            "s3",
+            region_name=_REGION,
+            endpoint_url=moto_server,
+            aws_access_key_id=_AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=_AWS_SECRET_ACCESS_KEY,
+        )
+        raw.put_object(Bucket=_BUCKET, Key="other/x.txt", Body=b"x")
+
+        service.upload("a/b.txt", b"hi")
+        assert raw.get_object(Bucket=_BUCKET, Key="media/prod/a/b.txt")["Body"].read() == b"hi"
+        assert service.download("a/b.txt") == b"hi"
+        assert service.exists("a/b.txt")
+
+        assert [e.storage_key for e in service.list().items] == ["a/"]
+        assert [e.storage_key for e in service.list(prefix="a/").items] == ["a/b.txt"]
+
+        service.copy("a/b.txt", "a/c.txt")
+        service.move("a/c.txt", "a/d.txt")
+        assert raw.get_object(Bucket=_BUCKET, Key="media/prod/a/d.txt")["Body"].read() == b"hi"
+        assert not service.exists("a/c.txt")
+
+        presigned = service.generate_presigned_url("a/b.txt")
+        assert "/media/prod/a/b.txt" in presigned.endpoint
+        assert requests.get(presigned.endpoint, params=presigned.query_params, timeout=10).content == b"hi"
+
+        assert service.delete("a/b.txt")
+        assert raw.get_object(Bucket=_BUCKET, Key="other/x.txt")["Body"].read() == b"x"
+    finally:
+        service.close()
+        _reset_bucket(moto_server)
+
+
+def test_public_url_includes_path_prefix(moto_server: str) -> None:
+    """Unsigned public URLs carry the prefix too."""
+    service = _configured_service(moto_server, default_acl="public-read", path_prefix="media")
+    try:
+        service.upload("p.txt", b"x")
+        assert service.get_access_url("p.txt") == f"{moto_server}/{_BUCKET}/media/p.txt"
+    finally:
+        service.close()
+        _reset_bucket(moto_server)
+
+
+def test_addressing_style_and_signature_version_reach_client() -> None:
+    """Settings are forwarded to botocore; virtual style puts the bucket in the public URL host."""
+    from bedrock.contrib.storage.backends.s3 import S3Backend
+
+    backend = S3Backend(
+        S3StorageSettings(
+            bucket_name=_BUCKET,
+            endpoint_url="https://s3.example.com",
+            access_key_id=_AWS_ACCESS_KEY_ID,
+            secret_access_key=_AWS_SECRET_ACCESS_KEY,
+            addressing_style="virtual",
+            signature_version="s3",
+        )
+    )
+    try:
+        config = backend._client.meta.config
+        assert config.s3["addressing_style"] == "virtual"
+        assert config.signature_version == "s3"
+        assert backend._plain_url("k.txt") == f"https://{_BUCKET}.s3.example.com/k.txt"
+    finally:
+        backend.close()
+
+
+def test_invalid_addressing_style_rejected() -> None:
+    """Unknown addressing styles fail at settings validation."""
+    with pytest.raises(ValueError):
+        S3StorageSettings(bucket_name=_BUCKET, addressing_style="bogus")  # type: ignore[arg-type]
