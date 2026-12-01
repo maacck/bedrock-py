@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/spec/v1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-01
+
+### Added
+
+- **S3 storage backend**: `S3StorageSettings` gains `path_prefix` (all objects live under it; `list`, keys and URLs stay prefix-transparent to callers), `addressing_style` (`auto` / `path` / `virtual`), and `signature_version` (`s3v4` default, `s3`). Defaults preserve existing behavior.
+
 ## [0.4.2] - 2026-11-28
 
 ### Added

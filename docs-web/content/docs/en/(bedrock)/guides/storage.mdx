@@ -85,6 +85,9 @@ storage.upload(
 | `STORAGE_S3_ENDPOINT_URL` | unset | Custom endpoint (MinIO, etc.) |
 | `STORAGE_S3_DEFAULT_ACL` | unset | Bucket-level default canned ACL |
 | `STORAGE_S3_CDN_BASE_URL` | unset | CDN origin for access/preview URL host rewriting |
+| `STORAGE_S3_PATH_PREFIX` | `""` | Key prefix all objects live under (e.g. `media/prod`); callers' keys exclude it |
+| `STORAGE_S3_ADDRESSING_STYLE` | `"auto"` | `auto`, `path`, or `virtual` (virtual-hosted needs a DNS-compatible bucket name) |
+| `STORAGE_S3_SIGNATURE_VERSION` | `"s3v4"` | `s3v4` or `s3` (legacy SigV2) |
 
 Supported canned ACLs: `private`, `public-read`, `public-read-write`, `authenticated-read`, `aws-exec-read`, `bucket-owner-read`, `bucket-owner-full-control`.
 
