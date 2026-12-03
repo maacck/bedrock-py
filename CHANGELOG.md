@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Entity search and pagination (`QuerySchema.search` / `.paginate`, `search_models` / `paginate_models`, and their async variants) no longer accept `base_select`. Replace `base_select=select(Model).where(condition)` with `where=[condition]`. Use `any()` / `has()` for relationship predicates and `options` for eager loading. To page the rows of an explicit join, use `paginate_select`, which returns dictionaries. Field projection helpers keep `base_select`.
+
 ### Fixed
 
 - `Container.scope()` continues closing scoped services after a `close()` failure. With a successful scope body, one cleanup exception propagates unchanged; several raise an `ExceptionGroup`. If the body fails or is cancelled, the original exception propagates with notes about cleanup failures.

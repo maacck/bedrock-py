@@ -916,7 +916,7 @@ class CursorPager(BasePager[CursorParams, CursorPageInfo]):
         ctx: PaginationContext[Any, CursorParams],
         keys: Sequence[_CursorSortKey],
     ) -> bool:
-        if ctx.mode != "models" or bool(ctx.options) or bool(getattr(ctx.filtered_stmt, "_with_options", ())):
+        if ctx.mode != "models" or ctx.options:
             return True
         model = ctx.resolved.model
         mapper = inspect(model)

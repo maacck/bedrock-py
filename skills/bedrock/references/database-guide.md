@@ -387,7 +387,7 @@ type UserFilter = Annotated[FilterNode, user_schema]
 
 | Scenario | Unpaginated | Paginated | Return type | Notes |
 |---|---|---|---|---|
-| **Models** | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | Supports `base_select`, `options` (data query only), optional server `limit`; no `group_by` |
+| **Models** | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | `where` (server predicates on root entities), `options` (data query only), optional `limit` on search; no `group_by` |
 | **Fields** | `search_fields` / `asearch_fields` | `paginate_fields` / `apaginate_fields` | `list[dict]` / `PageResult[dict]` | Single-table column projection and multi-column `group_by` |
 | **Select** | `search_select` / `asearch_select` | `paginate_select` / `apaginate_select` | `list[dict]` / `PageResult[dict]` | Explicit cross-table `JOIN` / `LEFT JOIN` / `aliased()` / aggregation `Select` |
 
@@ -416,6 +416,7 @@ page = paginate_models(
         "sort": [{"field": "name", "direction": "asc"}],
         "pagination": {"page": 1, "limit": 10},
     },
+    where=[UserModel.department_id == department_id],
     options=[selectinload(UserModel.department)],
 )
 # Async: await apaginate_models(db.asession, UserModel, query=..., options=[selectinload(UserModel.department)])

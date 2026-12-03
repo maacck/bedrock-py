@@ -896,7 +896,6 @@ class TestCustomExternalPager:
         while True:
             p = expr_schema.paginate(
                 pager_sync_session,
-                base_select=select(PagerEvent, PagerEvent.code.label("extra_c")),
                 query={
                     "sort": [{"field": "adjusted", "direction": "asc"}],
                     "pagination": {"cursor": cursor, "limit": 2},
@@ -964,7 +963,7 @@ class TestCustomExternalPager:
         pager = CursorPager()
         ctx = bool_schema._model_pagination_ctx(
             {"sort": [{"field": "score", "direction": "asc"}]},
-            base_select=None,
+            where=(),
             options=None,
         )
         keys = pager._resolve_sort_keys(ctx)
@@ -1074,14 +1073,13 @@ class TestCustomExternalPager:
             cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
         assert ranks_seen == ["E-2", "E-4", "E-1", "E-5", "E-3"]
 
-        # Options attached directly to base_select (with ctx.options=None) also avoid MissingGreenlet
-        base_with_load_only = select(PagerEvent).options(load_only(PagerEvent.id))
         ids_seen: list[int] = []
         cursor = None
         while True:
             page = await schema.apaginate(
                 pager_async_session,
-                base_select=base_with_load_only,
+                where=[PagerEvent.id <= 4],
+                options=[load_only(PagerEvent.id)],
                 query={
                     "sort": [{"field": "code", "direction": "desc"}],
                     "pagination": {"cursor": cursor, "limit": 2},
@@ -1091,7 +1089,7 @@ class TestCustomExternalPager:
             if not page.page_info.has_more:
                 break
             cursor = page.page_info.next_cursor  # type: ignore[attr-defined]
-        assert ids_seen == [5, 4, 3, 2, 1]
+        assert ids_seen == [4, 3, 2, 1]
 
     def test_page_result_round_trips_concrete_page_info_types_and_exposes_json_schema(self, pager_sync_session):
         # PageInfo round-trip
