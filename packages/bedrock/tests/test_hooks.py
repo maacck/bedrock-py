@@ -1,5 +1,7 @@
 """Unit tests for the Bedrock hook system."""
 
+from collections.abc import Awaitable
+
 import pytest
 from bedrock.hooks import HookNamespace, HookRegistry, hookimpl, hookspec
 from bedrock.hooks.exc import HookSpecNotFoundError
@@ -253,6 +255,40 @@ class TestHookNamespace:
 
         results = await ns.acall("check", x=5)
         assert results == [10]
+
+    @pytest.mark.asyncio
+    async def test_acall_firstresult_waits_for_sync_impl_result(self) -> None:
+        reg = HookRegistry()
+        ns = HookNamespace("auth", registry=reg)
+
+        @ns.spec(firstresult=True)
+        def lookup() -> str | None: ...
+
+        async def no_match() -> None:
+            return None
+
+        reg.register_impl("auth.lookup", lambda: no_match(), 0, None)
+        reg.register_impl("auth.lookup", lambda: "fallback", 1, None)
+
+        assert await ns.acall("lookup") == ["fallback"]
+
+    @pytest.mark.asyncio
+    async def test_acall_propagates_failure_from_returned_awaitable(self) -> None:
+        reg = HookRegistry()
+        ns = HookNamespace("auth", registry=reg)
+
+        @ns.spec
+        def verify() -> bool: ...
+
+        async def fail() -> bool:
+            raise ValueError("verification failed")
+
+        def wrapped() -> Awaitable[bool]:
+            return fail()
+
+        reg.register_impl("auth.verify", wrapped, 0, None)
+        with pytest.raises(ValueError, match="verification failed"):
+            await ns.acall("verify")
 
     def test_call_robust_catches_exceptions(self) -> None:
         reg = HookRegistry()

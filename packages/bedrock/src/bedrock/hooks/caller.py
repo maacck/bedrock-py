@@ -42,7 +42,7 @@ async def dispatch_acall(
 ) -> list[Any]:
     """Dispatch a hook call asynchronously.
 
-    Synchronous implementations are wrapped via :func:`asyncio.to_thread`.
+    Synchronous implementations run via :func:`asyncio.to_thread`; any awaitable they return is awaited.
     Async implementations are awaited directly.
 
     Args:
@@ -59,6 +59,8 @@ async def dispatch_acall(
             result = await impl.fn(**kwargs)
         else:
             result = await asyncio.to_thread(impl.fn, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
         if firstresult:
             if result is not None:
                 results.append(result)

@@ -1,5 +1,6 @@
 """Unit tests for the Bedrock DI container."""
 
+import asyncio
 import threading
 
 import pytest
@@ -16,6 +17,14 @@ class _FakeService:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _FailingClose:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def close(self) -> None:
+        raise self.error
 
 
 class _AnotherService:
@@ -167,6 +176,47 @@ class TestContainerScope:
             instance = c.resolve(_FakeService)
 
         assert instance.closed is True
+
+    def test_scope_continues_after_single_close_error(self) -> None:
+        c = Container()
+        error = OSError("broken close")
+        c.register("broken", factory=lambda: _FailingClose(error), lifetime=Lifetime.SCOPED)
+        c.register(_FakeService, factory=_FakeService, lifetime=Lifetime.SCOPED)
+
+        with pytest.raises(OSError) as raised, c.scope():
+            c.resolve("broken")
+            last = c.resolve(_FakeService)
+
+        assert raised.value is error
+        assert last.closed
+
+    def test_scope_groups_multiple_close_errors(self) -> None:
+        c = Container()
+        first, second = OSError("first close"), ValueError("second close")
+        c.register("first", factory=lambda: _FailingClose(first), lifetime=Lifetime.SCOPED)
+        c.register("second", factory=lambda: _FailingClose(second), lifetime=Lifetime.SCOPED)
+
+        with pytest.raises(ExceptionGroup) as raised, c.scope():
+            c.resolve("first")
+            c.resolve("second")
+
+        assert raised.value.exceptions == (first, second)
+
+    @pytest.mark.parametrize("error_type", [ValueError, asyncio.CancelledError])
+    def test_scope_preserves_body_error_on_close_failure(self, error_type: type[BaseException]) -> None:
+        c = Container()
+        c.register("broken", factory=lambda: _FailingClose(OSError("broken close")), lifetime=Lifetime.SCOPED)
+        c.register(_FakeService, factory=_FakeService, lifetime=Lifetime.SCOPED)
+        error = error_type("scope body")
+
+        with pytest.raises(error_type) as raised, c.scope():
+            c.resolve("broken")
+            last = c.resolve(_FakeService)
+            raise error
+
+        assert raised.value is error
+        assert last.closed
+        assert any("broken close" in note for note in error.__notes__)
 
     def test_scope_without_close_method_does_not_error(self) -> None:
         c = Container()

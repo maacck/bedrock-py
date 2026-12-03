@@ -154,6 +154,7 @@ with container.scope("request"):
 ### Cleanup
 
 When the scope exits, Bedrock calls `.close()` synchronously on scoped objects that provide it; asynchronous cleanup methods are not awaited. Scopes are context-local and nest: an inner scope has a separate cache, and exiting it restores the outer scope.
+A `close()` failure does not skip later services. If the body succeeded, a single cleanup exception propagates unchanged; several raise an `ExceptionGroup`. If the body failed or was cancelled, cleanup failures are notes on its original exception.
 
 ---
 

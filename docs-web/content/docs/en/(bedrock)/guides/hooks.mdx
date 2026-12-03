@@ -119,6 +119,7 @@ results = await auth_hooks.acall("get_permissions", user_id="user-1")
 
 Async hook calls await async implementations and automatically wrap sync
 implementations with `asyncio.to_thread()`.
+If a sync implementation returns an awaitable, `acall()` awaits it on the caller's event loop before collecting its value or applying `firstresult`. Errors from that await propagate normally.
 
 ### Robust calls
 

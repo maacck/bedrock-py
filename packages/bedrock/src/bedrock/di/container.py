@@ -197,7 +197,9 @@ class Container:
         """Context manager that enters a new DI scope.
 
         Scoped services resolved within this block share a single instance.
-        On exit, services that implement ``.close()`` are cleaned up.
+        On exit, all synchronous ``close()`` methods are attempted even if one raises an exception.
+        A single cleanup error propagates unchanged; multiple errors raise an ``ExceptionGroup``.
+        If the scope body raised, its exception propagates with notes about cleanup failures instead.
 
         Args:
             name: Human-readable name for this scope.
@@ -206,15 +208,31 @@ class Container:
             None — this is a context manager.
         """
         token = self._scope_manager.enter(name)
+        body_error: BaseException | None = None
         try:
             yield
+        except BaseException as exc:
+            body_error = exc
+            raise
         finally:
             frame = self._scope_manager.exit(token)
+            cleanup_errors: list[Exception] = []
             for key, value in frame.items():
                 if key.startswith("__"):
                     continue
-                if hasattr(value, "close"):
-                    value.close()
+                try:
+                    close = getattr(value, "close", None)
+                    if close is not None:
+                        close()
+                except Exception as exc:
+                    if body_error is not None:
+                        body_error.add_note(f"Closing {key} in scope {name!r} failed: {exc!r}")
+                    else:
+                        cleanup_errors.append(exc)
+            if len(cleanup_errors) == 1:
+                raise cleanup_errors[0]
+            if cleanup_errors:
+                raise ExceptionGroup(f"Errors closing services in scope {name!r}", cleanup_errors)
 
     def reset(self) -> None:
         """Clear all registrations and cached instances.
