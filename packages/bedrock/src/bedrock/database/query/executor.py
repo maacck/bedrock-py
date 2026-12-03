@@ -6,7 +6,7 @@ from typing import Any, TypeVar
 
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import CoreSchema
-from sqlalchemy import Column, Select, func, select
+from sqlalchemy import Column, Select, SQLColumnExpression, func, select
 from sqlalchemy.ext.associationproxy import AssociationProxyInstance
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, Session
@@ -187,7 +187,7 @@ class QuerySchema[M: BedrockModel]:
         self,
         query: QueryInput,
         *,
-        base_select: Select[Any] | None,
+        where: Sequence[SQLColumnExpression[bool]],
         options: Sequence[ExecutableOption] | None,
         server_limit: int | None = None,
         dialect_name: str | None = None,
@@ -196,8 +196,7 @@ class QuerySchema[M: BedrockModel]:
         where_clause = compile_where(spec, self._resolved)
         order_clauses = compile_order_by(spec, self._resolved, dialect_name=dialect_name)
 
-        base = select(self.model) if base_select is None else base_select
-        data_stmt = base.where(where_clause)
+        data_stmt = select(self.model).where(where_clause, *where)
         if order_clauses:
             data_stmt = data_stmt.order_by(*order_clauses)
         if options:
@@ -211,19 +210,15 @@ class QuerySchema[M: BedrockModel]:
         self,
         query: QueryInput,
         *,
-        base_select: Select[Any] | None,
+        where: Sequence[SQLColumnExpression[bool]],
         options: Sequence[ExecutableOption] | None,
         dialect_name: str | None = None,
     ) -> PaginationContext[M, Any]:
         spec = self.validate(query)
-        where_clause = compile_where(spec, self._resolved)
+        criteria = (compile_where(spec, self._resolved), *where)
         order_clauses = compile_order_by(spec, self._resolved, dialect_name=dialect_name)
-        base = select(self.model) if base_select is None else base_select
-        filtered = base.where(where_clause)
-        if base_select is None:
-            count_stmt: Select[Any] = select(func.count()).select_from(self.model).where(where_clause)
-        else:
-            count_stmt = _count_subquery(filtered)
+        filtered = select(self.model).where(*criteria)
+        count_stmt = select(func.count()).select_from(self.model).where(*criteria)
         return PaginationContext(
             filtered_stmt=filtered,
             order_clauses=order_clauses,
@@ -233,7 +228,6 @@ class QuerySchema[M: BedrockModel]:
             count_stmt=count_stmt,
             mode="models",
             options=options,
-            has_group_by=bool(getattr(filtered, "_group_by_clauses", ())),
         )
 
     def _fields_base(
@@ -366,18 +360,19 @@ class QuerySchema[M: BedrockModel]:
         session: Session,
         query: QueryInput = None,
         *,
-        base_select: Select[Any] | None = None,
+        where: Sequence[SQLColumnExpression[bool]] = (),
         options: Sequence[ExecutableOption] | None = None,
         limit: int | None = None,
     ) -> list[M]:
         """Execute an unpaginated entity search returning ORM instances.
 
+        Server-side ``where`` predicates restrict the root model alongside client filters.
         Validates *query* (including ``pagination`` if present) and silently
         ignores ``query.pagination`` without running a ``COUNT(*)`` query.
         """
         data_stmt = self._model_search_stmt(
             query,
-            base_select=base_select,
+            where=where,
             options=options,
             server_limit=limit,
             dialect_name=session_dialect_name(session, mapper=self.model),
@@ -389,14 +384,14 @@ class QuerySchema[M: BedrockModel]:
         session: AsyncSession,
         query: QueryInput = None,
         *,
-        base_select: Select[Any] | None = None,
+        where: Sequence[SQLColumnExpression[bool]] = (),
         options: Sequence[ExecutableOption] | None = None,
         limit: int | None = None,
     ) -> list[M]:
         """Asynchronous counterpart of :meth:`search` for ``AsyncSession``."""
         data_stmt = self._model_search_stmt(
             query,
-            base_select=base_select,
+            where=where,
             options=options,
             server_limit=limit,
             dialect_name=session_dialect_name(session, mapper=self.model),
@@ -409,13 +404,13 @@ class QuerySchema[M: BedrockModel]:
         session: Session,
         query: QueryInput = None,
         *,
-        base_select: Select[Any] | None = None,
+        where: Sequence[SQLColumnExpression[bool]] = (),
         options: Sequence[ExecutableOption] | None = None,
     ) -> PageResult[M]:
-        """Execute a paginated entity search returning :class:`PageResult`."""
+        """Page root entities; ``where`` scopes both items and total, loader ``options`` only the items."""
         ctx = self._model_pagination_ctx(
             query,
-            base_select=base_select,
+            where=where,
             options=options,
             dialect_name=session_dialect_name(session, mapper=self.model),
         )
@@ -426,13 +421,13 @@ class QuerySchema[M: BedrockModel]:
         session: AsyncSession,
         query: QueryInput = None,
         *,
-        base_select: Select[Any] | None = None,
+        where: Sequence[SQLColumnExpression[bool]] = (),
         options: Sequence[ExecutableOption] | None = None,
     ) -> PageResult[M]:
         """Asynchronous counterpart of :meth:`paginate` for ``AsyncSession``."""
         ctx = self._model_pagination_ctx(
             query,
-            base_select=base_select,
+            where=where,
             options=options,
             dialect_name=session_dialect_name(session, mapper=self.model),
         )
@@ -620,7 +615,7 @@ def search_models[M: BedrockModel](
     model: type[M],
     query: QueryInput = None,
     *,
-    base_select: Select[Any] | None = None,
+    where: Sequence[SQLColumnExpression[bool]] = (),
     options: Sequence[ExecutableOption] | None = None,
     limit: int | None = None,
     policy: QueryPolicy | None = None,
@@ -630,7 +625,7 @@ def search_models[M: BedrockModel](
     return compile_query_schema(model, policy=policy, pager=pager).search(
         session,
         query,
-        base_select=base_select,
+        where=where,
         options=options,
         limit=limit,
     )
@@ -641,7 +636,7 @@ async def asearch_models[M: BedrockModel](
     model: type[M],
     query: QueryInput = None,
     *,
-    base_select: Select[Any] | None = None,
+    where: Sequence[SQLColumnExpression[bool]] = (),
     options: Sequence[ExecutableOption] | None = None,
     limit: int | None = None,
     policy: QueryPolicy | None = None,
@@ -651,7 +646,7 @@ async def asearch_models[M: BedrockModel](
     return await compile_query_schema(model, policy=policy, pager=pager).asearch(
         session,
         query,
-        base_select=base_select,
+        where=where,
         options=options,
         limit=limit,
     )
@@ -662,7 +657,7 @@ def paginate_models[M: BedrockModel](
     model: type[M],
     query: QueryInput = None,
     *,
-    base_select: Select[Any] | None = None,
+    where: Sequence[SQLColumnExpression[bool]] = (),
     options: Sequence[ExecutableOption] | None = None,
     policy: QueryPolicy | None = None,
     pager: BasePager[Any, Any] | None = None,
@@ -671,7 +666,7 @@ def paginate_models[M: BedrockModel](
     return compile_query_schema(model, policy=policy, pager=pager).paginate(
         session,
         query,
-        base_select=base_select,
+        where=where,
         options=options,
     )
 
@@ -681,7 +676,7 @@ async def apaginate_models[M: BedrockModel](
     model: type[M],
     query: QueryInput = None,
     *,
-    base_select: Select[Any] | None = None,
+    where: Sequence[SQLColumnExpression[bool]] = (),
     options: Sequence[ExecutableOption] | None = None,
     policy: QueryPolicy | None = None,
     pager: BasePager[Any, Any] | None = None,
@@ -690,7 +685,7 @@ async def apaginate_models[M: BedrockModel](
     return await compile_query_schema(model, policy=policy, pager=pager).apaginate(
         session,
         query,
-        base_select=base_select,
+        where=where,
         options=options,
     )
 

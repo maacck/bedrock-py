@@ -138,6 +138,7 @@ results = auth_hooks.call("get_permissions", user_id="user-1")
 ### `await namespace.acall(name, **kwargs)`
 
 Async implementations are awaited; synchronous implementations run via `asyncio.to_thread`. `call()` invokes implementations directly and does not await async implementations.
+If a sync implementation returns an awaitable, `acall()` awaits it on the caller's loop before collecting the result or applying `firstresult`.
 
 ```python
 results = await auth_hooks.acall("get_permissions", user_id="user-1")

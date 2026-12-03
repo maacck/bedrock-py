@@ -108,6 +108,7 @@ with container.scope("request"):
 
 When the scope exits, Bedrock calls `.close()` on scoped services that provide
 that method.
+If a `close()` raises an ordinary exception, the remaining services are still closed. When the scope body succeeded, one cleanup error propagates unchanged and multiple errors raise an `ExceptionGroup`. When the body failed or was cancelled, its original exception propagates with cleanup failures attached as notes.
 
 ## Overrides for Tests
 

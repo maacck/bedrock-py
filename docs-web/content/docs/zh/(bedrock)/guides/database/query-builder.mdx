@@ -84,18 +84,20 @@ async def search_orders(
 
 | 场景 | 不分页 | 分页 | 返回类型 | 核心参数 |
 |------|--------|------|----------|----------|
-| **Models**（ORM 实体） | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | `base_select`、`options`（仅作用于数据查询）、可选服务端 `limit`；无 `group_by` |
+| **Models**（ORM 实体） | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | `where`（服务端条件）、`options`（仅加载数据）、可选的搜索上限 `limit`；无 `group_by` |
 | **Fields**（单表投影 / 聚合） | `search_fields` / `asearch_fields` | `paginate_fields` / `apaginate_fields` | `list[dict[str, Any]]` / `PageResult[dict[str, Any]]` | `fields`、多列 `group_by`、`base_select`、可选服务端 `limit` |
 | **Select**（跨表 `JOIN` / `aliased` / CTE） | `search_select` / `asearch_select` | `paginate_select` / `apaginate_select` | `list[dict[str, Any]]` / `PageResult[dict[str, Any]]` | 显式原生 SQLAlchemy `stmt`、可选服务端 `limit` |
 
 ### 1. 根据模型搜索与分页
 
+`where` 接收服务端构造的 SQLAlchemy 条件，不是客户端 JSON 字段。这些条件与客户端过滤条件按 AND 合并，同时约束 `items` 和 `total`。按关联记录筛选实体时，用 `.any()` 或 `.has()`，不要直接引用另一张表的列。如果要让显式 JOIN 后的每一行成为一项结果，用 `paginate_select`；它返回字典，不是模型实例。
+
 ```python
-from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from bedrock.database import apaginate_models, db, paginate_models, search_models
 
 # 分页查询 + 服务端租户隔离 + 显式预加载
+scope = [Order.tenant_id == tenant_id]
 page = paginate_models(
     db.session,
     Order,
@@ -113,15 +115,15 @@ page = paginate_models(
         ],
         "pagination": {"page": 1, "limit": 20},
     },
-    base_select=select(Order).where(Order.tenant_id == tenant_id),
+    where=scope,
     options=[selectinload(Order.customer)],
 )
 
 # 异步版本
-page = await apaginate_models(db.asession, Order, query=raw_json, options=[selectinload(Order.customer)])
+page = await apaginate_models(db.asession, Order, query=raw_json, where=scope, options=[selectinload(Order.customer)])
 
 # 不分页导出：直接复用同一份客户端 JSON（先校验 pagination 合法性，随后静默忽略且不跑 COUNT(*)）
-rows = search_models(db.session, Order, query=raw_json, limit=5000)
+rows = search_models(db.session, Order, query=raw_json, where=scope, limit=5000)
 ```
 
 ### 2. 根据单表字段投影与多列 `group_by`

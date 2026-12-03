@@ -84,18 +84,20 @@ Every pair is exported directly from `bedrock.database` and also available as me
 
 | Scenario | Unpaginated | Paginated | Return type | Key parameters |
 |----------|-------------|-----------|-------------|----------------|
-| **Models** (entities) | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | `base_select`, `options` (data query only), optional server `limit`; no `group_by` |
+| **Models** (entities) | `search_models` / `asearch_models` | `paginate_models` / `apaginate_models` | `list[M]` / `PageResult[M]` | `where` (server predicates), `options` (data query only), optional `limit` on search; no `group_by` |
 | **Fields** (single-table projection / aggregation) | `search_fields` / `asearch_fields` | `paginate_fields` / `apaginate_fields` | `list[dict[str, Any]]` / `PageResult[dict[str, Any]]` | `fields`, multi-column `group_by`, `base_select`, optional server `limit` |
 | **Select** (cross-table `JOIN` / `aliased` / CTE) | `search_select` / `asearch_select` | `paginate_select` / `apaginate_select` | `list[dict[str, Any]]` / `PageResult[dict[str, Any]]` | Explicit SQLAlchemy `stmt`, optional server `limit` |
 
 ### 1. Model Search & Pagination
 
+Pass server-side SQLAlchemy predicates in `where`, not in the client JSON. They are ANDed with the client filters for both items and total. To filter by related records, use `.any()` or `.has()` rather than referencing another table directly. For an explicit join where each joined row is a result, use `paginate_select` instead; it returns dictionaries, not model instances.
+
 ```python
-from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from bedrock.database import apaginate_models, db, paginate_models, search_models
 
 # Paginated listing with tenant isolation and explicit eager loading
+scope = [Order.tenant_id == tenant_id]
 page = paginate_models(
     db.session,
     Order,
@@ -113,15 +115,15 @@ page = paginate_models(
         ],
         "pagination": {"page": 1, "limit": 20},
     },
-    base_select=select(Order).where(Order.tenant_id == tenant_id),
+    where=scope,
     options=[selectinload(Order.customer)],
 )
 
 # Async variant
-page = await apaginate_models(db.asession, Order, query=raw_json, options=[selectinload(Order.customer)])
+page = await apaginate_models(db.asession, Order, query=raw_json, where=scope, options=[selectinload(Order.customer)])
 
 # Unpaginated export: reuses the exact same client JSON, validates pagination, then ignores it without COUNT(*)
-rows = search_models(db.session, Order, query=raw_json, limit=5000)
+rows = search_models(db.session, Order, query=raw_json, where=scope, limit=5000)
 ```
 
 ### 2. Single-Table Fields & Multi-Column `group_by`

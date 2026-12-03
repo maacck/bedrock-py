@@ -115,6 +115,7 @@ results = await auth_hooks.acall("get_permissions", user_id="user-1")
 ```
 
 异步 hook 调用会直接等待 async 实现，并把 sync 实现自动包裹到 `asyncio.to_thread()`。
+如果同步实现返回可等待对象，`acall()` 会在调用方的事件循环中等待它完成，再收集结果或判断 `firstresult`；等待期间抛出的异常会向调用方传播。
 
 ### Robust 调用
 

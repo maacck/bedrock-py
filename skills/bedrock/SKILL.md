@@ -7,7 +7,7 @@ description: >
   debugging module lifecycle issues, writing bootstrap hooks, configuring database migrations,
   writing tests for Bedrock modules, or building applications on top of Bedrock. Trigger on: "python project dependencies contains 'bedrock-py'", "working on a Bedrock module", "writing a manifest.yaml", "using bedrock CLI commands", "testing a Bedrock module"
 metadata:
-  bedrock-core: "0.4.3"
+  bedrock-core: "0.4.4"
 ---
 
 # Bedrock Application Development
@@ -305,7 +305,7 @@ page = paginate_models(
 # Returns PageResult[UserModel]: page.items, page.total, page.page_info
 ```
 
-- **Models** (`list[M]` / `PageResult[M]`): `search_models` / `asearch_models`, `paginate_models` / `apaginate_models` (explicit `options` and `base_select`; no `group_by`).
+- **Models** (`list[M]` / `PageResult[M]`): `search_models` / `asearch_models`, `paginate_models` / `apaginate_models` (`where=[predicate, ...]` restricts items and total; loader `options` apply only to items; no `group_by`).
 - **Single-table fields & multi-column `group_by`** (`list[dict]` / `PageResult[dict]`): `search_fields` / `asearch_fields`, `paginate_fields` / `apaginate_fields`.
 - **Cross-table explicit `Select`** (`list[dict]` / `PageResult[dict]`): `search_select` / `asearch_select`, `paginate_select` / `apaginate_select` (explicit `JOIN` / `LEFT JOIN` / `aliased()` with `QueryPolicy(extra_fields=..., sort_expressions=...)`; zero `auto_join` / `auto_loads`).
 - **Pluggable Pagers** (`pager=` on `QuerySchema` / `compile_query_schema` / `paginate_*`): `PagePager()` (default), `LimitOffsetPager(include_total=True)`, `CursorPager(include_total=True)` (opaque URL-safe Base64 JSON, automatic PK tie-breaker, `InvalidCursorError`), or external `BasePager` / `PaginationParams` / `BasePageInfo` subclasses returning unified `PageResult[T]`.

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/spec/v1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-04
+
+### Changed
+
+- **Breaking:** Entity search and pagination (`QuerySchema.search` / `.paginate`, `search_models` / `paginate_models`, and their async variants) no longer accept `base_select`. Replace `base_select=select(Model).where(condition)` with `where=[condition]`. Use `any()` / `has()` for relationship predicates and `options` for eager loading. To page the rows of an explicit join, use `paginate_select`, which returns dictionaries. Field projection helpers keep `base_select`.
+
+### Fixed
+
+- `Container.scope()` continues closing scoped services after a `close()` failure. With a successful scope body, one cleanup exception propagates unchanged; several raise an `ExceptionGroup`. If the body fails or is cancelled, the original exception propagates with notes about cleanup failures.
+- `acall()` now awaits awaitables returned by synchronous hook implementations before collecting results or applying `firstresult`.
+
 ## [0.4.3] - 2026-12-01
 
 ### Added

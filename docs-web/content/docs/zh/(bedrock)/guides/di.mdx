@@ -106,6 +106,7 @@ with container.scope("request"):
 ```
 
 当 scope 退出时，Bedrock 会对提供 `.close()` 方法的 scoped 服务调用清理逻辑。
+如果某个 `close()` 抛出普通异常，Bedrock 仍会清理其余服务。作用域内的代码正常结束时，单个清理异常原样抛出，多个异常合并为 `ExceptionGroup`。如果作用域内的代码已失败或被取消，仍传播原异常，清理失败记录在异常备注中。
 
 ## 测试中的覆盖
 

@@ -137,7 +137,7 @@ class TestModelExecutors:
                 "sort": [{"field": "total", "direction": "asc"}],
                 "pagination": {"page": 1, "limit": 1},
             },
-            base_select=select(ExecOrder).where(ExecOrder.tenant_id == 1),
+            where=[ExecOrder.tenant_id == 1],
             options=[selectinload(ExecOrder.creator)],
         )
         assert [o.code for o in items] == ["ORD-1", "ORD-2"]
@@ -173,16 +173,18 @@ class TestModelExecutors:
                 "sort": [{"field": "total", "direction": "desc"}],
                 "pagination": {"page": 1, "limit": 10},
             },
+            where=[ExecOrder.tenant_id == 1, ExecOrder.total >= 200],
             options=[selectinload(ExecOrder.creator)],
         )
-        assert page.total == 2
-        assert [o.code for o in page.items] == ["ORD-2", "ORD-1"]
+        assert page.total == 1
+        assert [o.code for o in page.items] == ["ORD-2"]
         assert page.items[0].creator.name == "Alice"
 
         items = await asearch_models(
             async_session,
             ExecOrder,
-            query={"search": "ORD-3"},
+            query={"search": "ORD-"},
+            where=[ExecOrder.tenant_id == 1, ExecOrder.status == "draft"],
         )
         assert [o.code for o in items] == ["ORD-3"]
 
@@ -199,10 +201,12 @@ class TestModelExecutors:
         page = paginate_models(
             sync_session,
             ExecUser,
-            query={"filter": {"field": "name", "op": "eq", "value": "Alice"}, "pagination": {"page": 1, "limit": 10}},
+            query={"filter": {"field": "country", "op": "eq", "value": "US"}, "pagination": {"page": 1, "limit": 1}},
+            where=[ExecUser.orders.any(ExecOrder.status == "paid")],
             options=[joinedload(ExecUser.orders)],
         )
         assert page.total == 1
+        assert page.page_info.has_more is False
         assert [u.name for u in page.items] == ["Alice"]
         assert len(page.items[0].orders) == 2
 
@@ -472,16 +476,6 @@ class TestCustomSelectExecutors:
     def test_paginated_executors_normalize_prior_limit_and_offset_consistently_sync(self, sync_session):
         limited_base = select(ExecOrder).limit(1).offset(2)
 
-        model_page = paginate_models(
-            sync_session,
-            ExecOrder,
-            base_select=limited_base,
-            query={"pagination": {"page": 1, "limit": 10}},
-        )
-        assert model_page.total == 4
-        assert len(model_page.items) == 4
-        assert model_page.page_info.has_more is False
-
         fields_page = paginate_fields(
             sync_session,
             ExecOrder,
@@ -508,15 +502,6 @@ class TestCustomSelectExecutors:
         self, async_session: AsyncSession
     ):
         limited_base = select(ExecOrder).limit(1).offset(2)
-
-        model_page = await apaginate_models(
-            async_session,
-            ExecOrder,
-            base_select=limited_base,
-            query={"pagination": {"page": 1, "limit": 10}},
-        )
-        assert model_page.total == 4
-        assert len(model_page.items) == 4
 
         fields_page = await apaginate_fields(
             async_session,
