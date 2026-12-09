@@ -5,13 +5,46 @@ dependencies and endpoints in worker threads with copied contexts, so state ente
 or cleaned up reliably at the end of the request.
 """
 
-from anyio import CancelScope
+from typing import TYPE_CHECKING
+
+from anyio import CancelScope, CapacityLimiter, to_thread
+from anyio.lowlevel import RunVar
 from bedrock.database import db
 from bedrock.di import container
-from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
+
 _REQUEST_TYPES = frozenset({"http", "websocket"})
+_CLEANUP_THREAD_TOKENS = 40
+_cleanup_limiter: RunVar[CapacityLimiter] = RunVar("_bedrock_fastapi_db_cleanup_limiter")
+
+
+def _get_cleanup_limiter() -> CapacityLimiter:
+    """Return the per-event-loop limiter dedicated to sync database session cleanup.
+
+    Keeping cleanup off AnyIO's default thread limiter prevents deadlocks when sync endpoints
+    fill the default worker pool while waiting on SQLAlchemy's ``QueuePool``.
+    """
+    try:
+        return _cleanup_limiter.get()
+    except LookupError:
+        limiter = CapacityLimiter(_CLEANUP_THREAD_TOKENS)
+        _cleanup_limiter.set(limiter)
+        return limiter
+
+
+def _cleanup_session(session: "Session") -> None:
+    """Roll back uncommitted work and close the session in a worker thread.
+
+    Closing in the worker thread ensures exiting ``db.session_scope()`` on the event loop does
+    not perform blocking driver I/O even if ``rollback()`` raises.
+    """
+    try:
+        session.rollback()
+    finally:
+        session.close()
 
 
 class RequestScopeMiddleware:
@@ -81,10 +114,14 @@ class DbSessionMiddleware:
             try:
                 await self.app(scope, receive, send)
             finally:
-                # Discard uncommitted work so the scope's own commit has nothing left. Shielded so a cancelled
-                # request still returns its connection, and in a worker thread because the rollback is blocking I/O.
-                with CancelScope(shield=True):
-                    await run_in_threadpool(session.rollback)
+                if session.in_transaction():
+                    # Discard uncommitted work and release the pooled connection on a dedicated limiter so
+                    # cleanup never queues behind sync endpoints waiting on QueuePool, and shield it so a
+                    # cancelled request still returns its connection cleanly.
+                    with CancelScope(shield=True):
+                        await to_thread.run_sync(_cleanup_session, session, limiter=_get_cleanup_limiter())
+                else:
+                    session.close()
 
 
 class AsyncDbSessionMiddleware:

@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `DbSessionMiddleware` now rolls back and closes active sessions using a dedicated per-event-loop AnyIO
+  `CapacityLimiter` instead of Starlette's default threadpool, preventing worker deadlocks against
+  SQLAlchemy's `QueuePool` under high sync concurrency and avoiding blocking driver I/O on the event loop
+  when exiting `db.session_scope()`.
+
 ### Changed
 
 - With `bedrock-core` 0.3.3+, `db.session` / `db.asession` no longer create a session on first access.

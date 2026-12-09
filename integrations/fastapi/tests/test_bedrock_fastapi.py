@@ -1,5 +1,7 @@
 """Behavior of the bedrock-fastapi middleware and exception handler inside a FastAPI app."""
 
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -7,6 +9,7 @@ from pathlib import Path
 import anyio
 import pytest
 from bedrock.database import DbSettings, db
+from bedrock.database.session_factory import SessionFactory
 from bedrock.di import Lifetime, container
 from bedrock.exc import BedrockExc, ImproperlyConfigured
 from bedrock_fastapi import (
@@ -17,8 +20,9 @@ from bedrock_fastapi import (
 )
 from fastapi import Depends, FastAPI, WebSocket
 from fastapi.testclient import TestClient
-from sqlalchemy import String, event, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import String, create_engine, event, select, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 
 class Base(DeclarativeBase):
@@ -170,6 +174,128 @@ def test_db_session_middleware_rolls_back_cleanly_when_the_request_is_cancelled(
 
     anyio.run(run)
     assert invalidations == []
+
+
+def test_db_session_middleware_does_not_deadlock_threadpool_against_queue_pool(tmp_path: Path) -> None:
+    """Concurrent sync requests exceeding AnyIO's threadpool must not deadlock on middleware cleanup."""
+
+    pool_timeout = 2.0
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'pool.db'}",
+        poolclass=QueuePool,
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=pool_timeout,
+        connect_args={"check_same_thread": False},
+    )
+    app = FastAPI()
+    app.add_middleware(DbSessionMiddleware)
+
+    # Untyped route isolates DbSessionMiddleware cleanup from FastAPI's serialize_response threadpool hop.
+    @app.get("/sync")
+    def sync_route():  # type: ignore[no-untyped-def]
+        db.session.execute(text("SELECT 1")).scalar_one()
+        time.sleep(0.05)
+        return {"ok": True}
+
+    async def call_sync(results: list[tuple[int | None, BaseException | None]]) -> None:
+        status: int | None = None
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/sync",
+            "raw_path": b"/sync",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, object]) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]  # type: ignore[assignment]
+
+        try:
+            await app(scope, receive, send)
+        except Exception as exc:
+            results.append((status, exc))
+        else:
+            results.append((status, None))
+
+    async def run() -> tuple[float, list[tuple[int | None, BaseException | None]]]:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original_tokens = limiter.total_tokens
+        limiter.total_tokens = 4
+        db._engine = engine
+        db._session_factory = SessionFactory(sessionmaker(bind=engine, autoflush=False, autocommit=False))
+        results: list[tuple[int | None, BaseException | None]] = []
+        started = time.monotonic()
+        try:
+            async with anyio.create_task_group() as tg:
+                for _ in range(10):
+                    tg.start_soon(call_sync, results)
+            return time.monotonic() - started, results
+        finally:
+            limiter.total_tokens = original_tokens
+            db.close()
+
+    elapsed, results = anyio.run(run)
+    assert all(status == 200 and exc is None for status, exc in results)
+    assert len(results) == 10
+    assert elapsed < pool_timeout
+
+
+def test_db_session_middleware_closes_session_off_event_loop_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If rollback raises, cleanup still closes the session in a worker thread rather than on the event loop."""
+
+    loop_thread_id: int | None = None
+    rollback_thread_ids: list[int] = []
+    close_thread_ids: list[int] = []
+    captured_session: list[object] = []
+
+    async def run() -> None:
+        nonlocal loop_thread_id
+        loop_thread_id = threading.get_ident()
+        _init_db(tmp_path)
+        try:
+
+            async def handler(scope: dict, receive: object, send: object) -> None:
+                session = db.session
+                captured_session.append(session)
+                session.execute(select(Item))
+
+                original_close = session.close
+
+                def failing_rollback() -> None:
+                    rollback_thread_ids.append(threading.get_ident())
+                    raise RuntimeError("simulated rollback failure")
+
+                def tracked_close() -> None:
+                    close_thread_ids.append(threading.get_ident())
+                    original_close()
+
+                monkeypatch.setattr(session, "rollback", failing_rollback)
+                monkeypatch.setattr(session, "close", tracked_close)
+
+            with pytest.raises(RuntimeError, match="simulated rollback failure"):
+                await DbSessionMiddleware(handler)({"type": "http"}, None, None)
+        finally:
+            db.close()
+
+    anyio.run(run)
+    assert loop_thread_id is not None
+    assert rollback_thread_ids[0] != loop_thread_id
+    assert close_thread_ids[0] != loop_thread_id
+    assert not captured_session[0].in_transaction()  # type: ignore[union-attr]
 
 
 class InventoryError(BedrockExc):
