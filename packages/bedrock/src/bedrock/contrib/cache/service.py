@@ -118,6 +118,11 @@ class CacheService:
         self._backend = None
         self._open: list[_OpenBackend] = []
 
+    @property
+    def is_configured(self) -> bool:
+        """Return whether a cache backend is currently configured."""
+        return self._backend is not None
+
     def configure(
         self,
         backend_name: str | None = None,

@@ -30,7 +30,7 @@ user = await cache.aget("user:456")
 
 ### 后端选择
 
-将 `CACHE_BACKEND` 设为已注册的后端名称，默认为 `memory`。缓存模块的 `ready` 钩子会调用 `cache.configure()`；脚本中从未配置过缓存时，第一次操作也会这样做，因此两种情况都会读取 `CACHE_BACKEND`。各后端从自己的前缀（`CACHE_MEMORY_`、`CACHE_REDIS_`）读取设置：
+将 `CACHE_BACKEND` 设为已注册的后端名称，默认为 `memory`。缓存模块的 `ready` 钩子仅在尚未配置后端时（`not cache.is_configured`）调用 `cache.configure()`；脚本中从未配置过缓存时，第一次操作也会这样做，因此两种情况都会读取 `CACHE_BACKEND`。各后端从自己的前缀（`CACHE_MEMORY_`、`CACHE_REDIS_`）读取设置：
 
 ```bash
 CACHE_BACKEND=redis
@@ -40,7 +40,7 @@ CACHE_REDIS_KEY_PREFIX=myapp:
 
 名称未知时，启动会因 `BackendNotConfiguredError` 失败，错误信息会指出该名称来自 `CACHE_BACKEND`。在 `on_load` 钩子中登记的自定义后端也可以这样选择，因为 `ready` 在所有模块加载完成后才运行。
 
-也可以在代码中传入名称来选择；显式传入的名称会忽略 `CACHE_BACKEND`：
+也可以在代码中传入名称来选择；显式传入的名称会忽略 `CACHE_BACKEND`。在依赖 `bedrock.contrib.cache` 的 Bedrock 应用中，可以在应用模块的 `bootstrap.py:on_load` 中调用 `cache.configure(...)`，缓存模块的 `ready` 钩子会保留已配置的后端，而不会先初始化 `memory`：
 
 ```python
 from bedrock.contrib.cache import cache
@@ -49,6 +49,8 @@ cache.configure()         # backend named by CACHE_BACKEND (memory when unset)
 cache.configure("memory")
 cache.configure("redis")  # requires: uv add bedrock-core[cache-redis]
 ```
+
+可以通过 `cache.is_configured` 判断当前是否已有激活的后端。
 
 ### 自定义设置
 

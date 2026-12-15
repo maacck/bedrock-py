@@ -10,9 +10,18 @@ import pytest
 from bedrock.contrib.cache import CacheCloseError, CacheService, cache, register_backend
 from bedrock.contrib.cache.backends.memory import InMemoryBackend
 from bedrock.contrib.metric import MetricsManager, metrics
-from bedrock.contrib.rate_limit import RateLimitService, rate_limit
+from bedrock.contrib.rate_limit import (
+    RateLimitDecision,
+    RateLimitPolicy,
+    RateLimitService,
+    rate_limit,
+)
+from bedrock.contrib.rate_limit import (
+    register_backend as register_rate_limit_backend,
+)
 from bedrock.contrib.storage import storage
 from bedrock.module import ModuleAsyncRequiredError, ModuleLifecycleError, ModuleLifecycleState, ModuleRegistry
+from bedrock.testing import ModuleFactory
 
 pytestmark = pytest.mark.filterwarnings(
     "error::RuntimeWarning",
@@ -151,6 +160,16 @@ class TestCacheService:
         asyncio.run(service.aclose())
         assert service.has_async_resources() is False
 
+    def test_is_configured_tracks_active_backend(self) -> None:
+        service = CacheService()
+        assert service.is_configured is False
+
+        service.configure("memory")
+        assert service.is_configured is True
+
+        service.close()
+        assert service.is_configured is False
+
 
 class TestRedisBackendClients:
     def test_close_and_aclose_release_different_clients(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,6 +257,40 @@ class TestCacheModuleHooks:
 
         assert isinstance(clean_cache.get_backend(), FakeRedisLikeBackend)
         asyncio.run(registry.ashutdown())
+        assert fake_log == ["close", "aclose:start", "aclose:done"]
+
+    @pytest.mark.parametrize("env_value", [None, "memory", "nonexistent"])
+    def test_ready_preserves_backend_configured_during_on_load(
+        self,
+        clean_cache: CacheService,
+        fake_log: list[str],
+        module_factory: ModuleFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        env_value: str | None,
+    ) -> None:
+        if env_value is None:
+            monkeypatch.delenv("CACHE_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("CACHE_BACKEND", env_value)
+
+        app_name = module_factory(
+            "cache_on_load_app",
+            manifest={"title": "App", "version": "1.0.0", "depends_on": ["bedrock.contrib.cache"]},
+            bootstrap=(
+                "from bedrock.contrib.cache import cache\n\n"
+                "def on_load(*, app) -> None:\n"
+                '    cache.configure("lifecycle-fake-redis")\n'
+            ),
+        )
+        registry = ModuleRegistry()
+        registry.populate([app_name])
+
+        assert clean_cache.is_configured is True
+        assert isinstance(clean_cache.get_backend(), FakeRedisLikeBackend)
+        assert len(clean_cache._open) == 1
+
+        asyncio.run(registry.ashutdown())
+        assert clean_cache.is_configured is False
         assert fake_log == ["close", "aclose:start", "aclose:done"]
 
     def test_async_close_failure_keeps_the_module_retryable(
@@ -408,9 +461,46 @@ class TestStorageModuleHooks:
         assert storage._backend is None
 
 
+class _FakeRateLimitBackend:
+    """In-memory stand-in for a custom rate-limit backend configured during on_load."""
+
+    holds_async_resources = False
+    settings = None
+    closed = 0
+
+    def __init__(self, settings: object = None) -> None:
+        self.settings = settings
+
+    def hit(self, storage_key: str, policy: RateLimitPolicy, cost: int = 1) -> RateLimitDecision:
+        return RateLimitDecision(
+            allowed=True, limit=policy.limit, remaining=policy.limit - cost, retry_after=0.0, reset_after=0.0
+        )
+
+    async def ahit(self, storage_key: str, policy: RateLimitPolicy, cost: int = 1) -> RateLimitDecision:
+        return self.hit(storage_key, policy, cost)
+
+    def reset(self, storage_key: str) -> None:
+        pass
+
+    async def areset(self, storage_key: str) -> None:
+        pass
+
+    def close(self) -> None:
+        type(self).closed += 1
+
+    async def aclose(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _register_fake_rate_limit() -> None:
+    register_rate_limit_backend("lifecycle-fake-rate-limit", _FakeRateLimitBackend)
+
+
 @pytest.fixture
 def clean_rate_limit(monkeypatch: pytest.MonkeyPatch) -> Iterator[RateLimitService]:
     monkeypatch.delenv("RATE_LIMIT_BACKEND", raising=False)
+    _FakeRateLimitBackend.closed = 0
     rate_limit._backend = None
     rate_limit._open = []
     yield rate_limit
@@ -419,6 +509,39 @@ def clean_rate_limit(monkeypatch: pytest.MonkeyPatch) -> Iterator[RateLimitServi
 
 
 class TestRateLimitModuleHooks:
+    @pytest.mark.parametrize("env_value", [None, "redis", "nonexistent"])
+    def test_ready_preserves_backend_configured_during_on_load(
+        self,
+        clean_rate_limit: RateLimitService,
+        module_factory: ModuleFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        env_value: str | None,
+    ) -> None:
+        if env_value is None:
+            monkeypatch.delenv("RATE_LIMIT_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("RATE_LIMIT_BACKEND", env_value)
+
+        app_name = module_factory(
+            "rate_limit_on_load_app",
+            manifest={"title": "App", "version": "1.0.0", "depends_on": ["bedrock.contrib.rate_limit"]},
+            bootstrap=(
+                "from bedrock.contrib.rate_limit import rate_limit\n\n"
+                "def on_load(*, app) -> None:\n"
+                '    rate_limit.configure("lifecycle-fake-rate-limit")\n'
+            ),
+        )
+        registry = ModuleRegistry()
+        registry.populate([app_name])
+
+        assert clean_rate_limit.is_configured is True
+        assert isinstance(clean_rate_limit.get_backend(), _FakeRateLimitBackend)
+        assert len(clean_rate_limit._open) == 1
+
+        registry.shutdown()
+        assert clean_rate_limit.is_configured is False
+        assert _FakeRateLimitBackend.closed == 1
+
     @pytest.mark.parametrize("mode", ["sync", "async"])
     def test_ready_configures_redis_and_shutdown_closes_both_clients(
         self, mode: str, clean_rate_limit: RateLimitService, monkeypatch: pytest.MonkeyPatch

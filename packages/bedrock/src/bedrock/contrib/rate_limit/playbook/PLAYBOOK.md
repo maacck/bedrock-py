@@ -21,7 +21,7 @@ uv add "bedrock-core[rate-limit-redis]"
 RATE_LIMIT_REDIS_URL=redis://redis:6379/0
 ```
 
-Add `bedrock.contrib.rate_limit` to your module's `depends_on`. Its `ready` hook configures the backend named by `RATE_LIMIT_BACKEND` (default `redis`); the first call does the same when the module was never readied. Without the extra, `ready` fails with `RateLimitBackendNotConfiguredError` naming `bedrock-core[rate-limit-redis]`. Redis is not contacted until the first call.
+Add `bedrock.contrib.rate_limit` to your module's `depends_on`. Its `ready` hook configures the backend named by `RATE_LIMIT_BACKEND` (default `redis`) only when `rate_limit.is_configured` is `False`; configuring `rate_limit.configure(...)` explicitly in your application's `bootstrap.py:on_load` keeps that backend and skips default initialization. The first call also configures from `RATE_LIMIT_BACKEND` when the module was never readied. Without the extra (and without a custom backend configured in `on_load`), `ready` fails with `RateLimitBackendNotConfiguredError` naming `bedrock-core[rate-limit-redis]`. Redis is not contacted until the first call.
 
 ## Usage
 
@@ -55,7 +55,7 @@ Redis settings: `url` (`redis://localhost:6379`; a database in the URL takes pre
 
 ## Custom Backend Registration
 
-Register in `bootstrap.py:on_load` with `register_backend(name, backend_cls)` (a class, or a factory taking `settings=`) or `register_backend_lazy(name, "module:attribute", install_requirement=...)`, then set `RATE_LIMIT_BACKEND=<name>`. The backend implements `RateLimitBackend` (`hit`/`ahit(storage_key, policy, cost)`, `reset`/`areset(storage_key)`, `close`/`aclose`, `settings`, `holds_async_resources`) and must evaluate the GCRA token bucket atomically per key. `configure()` checks member names only; cover custom backends with contract tests.
+Register in `bootstrap.py:on_load` with `register_backend(name, backend_cls)` (a class, or a factory taking `settings=`) or `register_backend_lazy(name, "module:attribute", install_requirement=...)`, then either select it with `RATE_LIMIT_BACKEND=<name>` or call `rate_limit.configure(name, settings=...)` in `on_load`. The backend implements `RateLimitBackend` (`hit`/`ahit(storage_key, policy, cost)`, `reset`/`areset(storage_key)`, `close`/`aclose`, `settings`, `holds_async_resources`) and must evaluate the GCRA token bucket atomically per key. `configure()` checks member names only; cover custom backends with contract tests.
 
 `close()` / `aclose()` release the current backend and any backend `configure()` replaced; the module's `on_shutdown` calls both.
 

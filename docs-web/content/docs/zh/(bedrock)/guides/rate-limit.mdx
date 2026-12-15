@@ -39,7 +39,7 @@ RATE_LIMIT_REDIS_URL=redis://redis:6379/0
 RATE_LIMIT_REDIS_KEY_PREFIX=rate_limit:  # default
 ```
 
-使用限流的模块都要在 `depends_on` 中加入 `bedrock.contrib.rate_limit`。该模块的 `ready` 钩子会调用 `rate_limit.configure()`，读取 `RATE_LIMIT_BACKEND`；如果模块从未执行 ready，第一次调用时也会这样做。未安装 extra 时，启动会以 `RateLimitBackendNotConfiguredError` 失败，错误信息会给出 `bedrock-core[rate-limit-redis]`。创建客户端不会建立连接：Redis 不可达时，要到第一次调用才会以 `RateLimitBackendError` 暴露出来。
+使用限流的模块都要在 `depends_on` 中加入 `bedrock.contrib.rate_limit`。该模块的 `ready` 钩子仅在尚未配置后端时（`not rate_limit.is_configured`）调用 `rate_limit.configure()` 并读取 `RATE_LIMIT_BACKEND`；如果模块从未执行 ready，第一次调用时也会这样做。未安装 extra 且未在 `on_load` 中显式配置后端时，启动会以 `RateLimitBackendNotConfiguredError` 失败，错误信息会给出 `bedrock-core[rate-limit-redis]`。创建客户端不会建立连接：Redis 不可达时，要到第一次调用才会以 `RateLimitBackendError` 暴露出来。
 
 `RATE_LIMIT_REDIS_*` 与缓存的 `CACHE_REDIS_*` 互相独立。配置相同的 URL 即可共用同一个 Redis，配置不同的 URL 则可以把限流数据与缓存数据隔离。
 
@@ -51,12 +51,13 @@ RATE_LIMIT_REDIS_KEY_PREFIX=rate_limit:  # default
 | `RATE_LIMIT_REDIS_KEY_PREFIX` | `rate_limit:` | 所有 key 的前缀 |
 | `RATE_LIMIT_REDIS_MAX_CONNECTIONS` | `50` | 每个客户端的连接池大小 |
 
-也可以在代码中传入名称和配置：
+也可以在应用模块的 `bootstrap.py:on_load` 中显式配置（`ready` 钩子会保留该后端，不再初始化默认后端）：
 
 ```python
 from bedrock.contrib.rate_limit import RedisRateLimitSettings, rate_limit
 
-rate_limit.configure("redis", settings=RedisRateLimitSettings(url="redis://limits:6379/0"))
+def on_load(**kwargs) -> None:
+    rate_limit.configure("redis", settings=RedisRateLimitSettings(url="redis://limits:6379/0"))
 ```
 
 ### 注册自定义后端
@@ -121,6 +122,7 @@ except RateLimitBackendError:
 | `ahit` | `async ahit(policy, key, cost=1) -> RateLimitDecision` | `hit` 的异步版本 |
 | `reset` | `reset(policy, key) -> None` | 让桶回满 |
 | `areset` | `async areset(policy, key) -> None` | `reset` 的异步版本 |
+| `is_configured` | `is_configured -> bool` | 当前是否已有激活的后端 |
 | `configure` | `configure(backend_name=None, settings=None) -> RateLimitBackend` | 选择后端；传 `None` 时读取 `RATE_LIMIT_BACKEND` |
 | `get_backend` | `get_backend() -> RateLimitBackend` | 当前后端，未配置时惰性配置 |
 | `close` / `aclose` | `close()`、`async aclose()` | 释放已创建的所有后端的同步 / 异步客户端 |

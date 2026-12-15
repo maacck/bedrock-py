@@ -8,14 +8,16 @@ from bedrock.module import AppConfig, ModuleRegistry
 
 
 def ready(*, registry: ModuleRegistry, app: AppConfig) -> None:
-    """Configure the backend named by ``CACHE_BACKEND`` (memory when unset) once all modules are loaded.
+    """Configure the backend named by ``CACHE_BACKEND`` (memory when unset) if no backend is configured yet.
 
-    Custom backends registered in an ``on_load`` hook can be selected this way, since ``ready`` runs after
-    every module was installed.
+    Applications that configure ``cache`` explicitly in their ``on_load`` hook keep that backend; custom
+    backends registered in ``on_load`` without calling ``configure()`` can still be selected through
+    ``CACHE_BACKEND`` because ``ready`` runs after every module was installed.
     """
     from .service import cache
 
-    cache.configure()
+    if not cache.is_configured:
+        cache.configure()
 
 
 def on_shutdown(*, registry: ModuleRegistry, app: AppConfig) -> Awaitable[None] | None:

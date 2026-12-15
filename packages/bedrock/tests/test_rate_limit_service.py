@@ -183,7 +183,13 @@ def test_registered_backend_is_selected_by_name_or_env(monkeypatch: pytest.Monke
     name = f"test-custom-{uuid.uuid4().hex}"
     register_backend(name, _SpyBackend)
 
-    assert isinstance(RateLimitService().configure(name), _SpyBackend)
+    svc = RateLimitService()
+    assert svc.is_configured is False
+    assert isinstance(svc.configure(name), _SpyBackend)
+    assert svc.is_configured is True
+    svc.close()
+    assert svc.is_configured is False
+
     monkeypatch.setenv("RATE_LIMIT_BACKEND", name)
     assert isinstance(RateLimitService().get_backend(), _SpyBackend)
 

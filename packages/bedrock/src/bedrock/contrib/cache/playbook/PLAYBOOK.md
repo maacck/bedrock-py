@@ -43,7 +43,7 @@ cache.set("user:1", {"name": "Alice"}, ex=300)
 value = cache.get("user:1")  # -> {"name": "Alice"}
 ```
 
-Inside a Bedrock app, the cache module's `ready` hook calls `cache.configure()`, so set `CACHE_BACKEND=redis` (plus `CACHE_REDIS_*`) to use Redis without code. An unknown name fails startup with `BackendNotConfiguredError` naming `CACHE_BACKEND`. See `references/lifecycle.md`.
+Inside a Bedrock app, the cache module's `ready` hook calls `cache.configure()` only when no backend has been configured yet. Set `CACHE_BACKEND=redis` (plus `CACHE_REDIS_*`) to use Redis without code, or call `cache.configure(...)` explicitly in your application's `bootstrap.py:on_load` (with `depends_on: [bedrock.contrib.cache]`) so `ready` keeps your backend and never initializes memory first. An unknown `CACHE_BACKEND` name fails startup with `BackendNotConfiguredError` naming `CACHE_BACKEND`. See `references/lifecycle.md`.
 
 ## Custom Backend Registration
 
@@ -118,9 +118,10 @@ Memory is process-local. Use Redis for multiple processes. Redis `clear()` scans
 
 | Hook / method | What happens |
 |---------------|----------------|
-| `ready` | `cache.configure()` → backend named by `CACHE_BACKEND` (default memory) |
+| `ready` | If `not cache.is_configured`, calls `cache.configure()` → backend named by `CACHE_BACKEND` (default memory); leaves backends configured in `on_load` untouched |
 | `on_shutdown` | `cache.close()`, then returns `cache.aclose()` when a backend still holds async clients (Redis); the registry awaits it before the module counts as shut down |
 | `on_load` | not implemented |
+| `cache.is_configured` | `True` while an active backend is configured |
 | `cache.configure(name=None, settings=None)` | Replace the active backend; `None` reads `CACHE_BACKEND` (default `"memory"`); logs the backend name at INFO |
 | `cache.get_backend()` | Lazy `configure()` if unset |
 | `cache.close()` / `aclose()` | Close the sync / async clients; failures raise `CacheCloseError` after every backend was attempted |

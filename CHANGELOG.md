@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/spec/v1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `bedrock.contrib.cache` and `bedrock.contrib.rate_limit`: `CacheService.is_configured` and `RateLimitService.is_configured` report whether a backend is currently active, and both modules' `ready` hooks now skip default `configure()` when a backend was already configured during `on_load` instead of overwriting it with the environment default.
+
 ## [0.4.4] - 2026-12-04
 
 ### Changed

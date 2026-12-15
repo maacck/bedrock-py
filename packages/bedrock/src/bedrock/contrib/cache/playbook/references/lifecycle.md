@@ -9,7 +9,7 @@ Two layers: the Bedrock **module** hooks, and the `CacheService` / entry lifetim
 | Hook | Implemented | Effect |
 |------|-------------|--------|
 | `on_load` | no | — |
-| `ready(*, registry, app)` | yes | `cache.configure()` → backend named by `CACHE_BACKEND` (default **memory**) |
+| `ready(*, registry, app)` | yes | If `not cache.is_configured`, runs `cache.configure()` → backend named by `CACHE_BACKEND` (default **memory**). Backends configured during `on_load` are kept as-is. |
 | `on_shutdown(*, registry, app)` | yes | `cache.close()`; returns `cache.aclose()` if a backend still holds async clients, which the registry awaits |
 
 `ready` runs after every module is loaded. `on_shutdown` runs in reverse dependency order when the registry shuts down.
@@ -25,22 +25,21 @@ CACHE_BACKEND=redis
 CACHE_REDIS_KEY_PREFIX=yourapp:
 ```
 
-`ready` then configures Redis directly. A backend your module registers in `on_load` can be named the same way. If the settings must be built in code, reconfigure **after** cache's `ready`, from your application's `ready`:
+`ready` then configures Redis directly. A backend your module registers in `on_load` can be named the same way. If the backend or its settings must be built in code, configure `cache` in your application's `on_load` (and declare `bedrock.contrib.cache` in `depends_on`):
 
 ```python
 # yourapp/bootstrap.py
 from bedrock.contrib.cache import cache
 from bedrock.contrib.cache.backends.redis import RedisCacheSettings
 
-def ready(*, registry, app) -> None:
-    cache.close()
+def on_load(*, registry, app) -> None:
     cache.configure(
         "redis",
         settings=RedisCacheSettings(key_prefix="yourapp:"),
     )
 ```
 
-Call `close()` first so the backend from cache's `ready` is not kept open until shutdown. Declare a dependency on `bedrock.contrib.cache` so your `ready` runs after it.
+Because `cache.is_configured` is already `True` when `ready` runs, cache's `ready` hook skips default configuration—the memory backend is never initialized, and every module's `ready` hook sees Redis immediately. If you must reconfigure later in `ready`, call `cache.close()` (and `await cache.aclose()` for async clients) first so the replaced backend is not kept open until shutdown.
 
 Outside the registry:
 
@@ -65,6 +64,7 @@ unconfigured  --configure()/get_backend()-->  active  --close()/aclose()-->  unc
 
 | Method | Behavior |
 |--------|----------|
+| `is_configured` | Read-only property: `True` while an active backend is configured, `False` before `configure()` or after `close()` / `aclose()`. |
 | `configure(name=None, settings=None)` | Instantiate the named backend and store it; `None` reads `CACHE_BACKEND` (default `"memory"`). Logs `Cache backend configured: {name}` at INFO. Unknown name → `BackendNotConfiguredError` (the message says `from CACHE_BACKEND` when the name came from the environment). The previous backend is kept for shutdown rather than closed now. |
 | `get_backend()` | Return the active backend, or `configure()` if none. |
 | `close()` | Close the sync side of the current and replaced backends, then `_backend = None`. Safe if already unconfigured. Raises `CacheCloseError` after attempting every backend. |

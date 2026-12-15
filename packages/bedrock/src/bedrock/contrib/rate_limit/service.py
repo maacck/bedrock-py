@@ -115,7 +115,7 @@ class RateLimitService:
             ...  # raise a domain error carrying decision.retry_after
 
     The backend named by ``RATE_LIMIT_BACKEND`` (``redis`` when unset) is configured by the module's ``ready``
-    hook, or lazily on first use.
+    hook when no backend was configured during ``on_load``, or lazily on first use.
     """
 
     _backend: RateLimitBackend | None
@@ -125,6 +125,11 @@ class RateLimitService:
         self._open: list[_OpenBackend] = []
         self._policies: dict[str, RateLimitPolicy] = {}
         self._policies_lock = threading.Lock()
+
+    @property
+    def is_configured(self) -> bool:
+        """Return whether a rate-limit backend is currently configured."""
+        return self._backend is not None
 
     def configure(self, backend_name: str | None = None, settings: BaseSettings | None = None) -> RateLimitBackend:
         """Configure the service with a registered backend.
