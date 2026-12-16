@@ -23,7 +23,7 @@ bedrock [OPTIONS] COMMAND [ARGS]
 | 组 | 用途 |
 |-------|---------|
 | `bedrock run` | 运行模块专属命令 |
-| `bedrock app` | 读取：`inspect`、`info`、`playbook`。写入：`install` |
+| `bedrock app` | 读取：`inspect`、`check`、`info`、`playbook`。写入：`install` |
 | `bedrock db` | 状态（只读）：`heads`、`current`、`check`、`history`。写入：`revision`、`upgrade`、`downgrade`、`adopt`、`init-ledger` |
 
 只有 `run`、`app`、`db` 三组。原 `bedrock manage` 组和 `bedrock db uninstall` 已移除。
@@ -64,6 +64,42 @@ $ bedrock app inspect myapp.users
 **退出码：**
 - `0` — 所有检查通过
 - `1` — 校验失败
+
+---
+
+### `bedrock app check`
+
+检查跨模块 Python import 与 SQLAlchemy 外键方向是否严格遵守 `manifest.yaml` 中声明的直接 `depends_on` 依赖图。
+
+```bash
+bedrock app check <import_path>... [--all] [--no-fk]
+```
+
+| 选项 | 说明 |
+|--------|-------------|
+| `--all` | 检查每个已发现模块下的全部 Python 文件，而不仅限于 models 文件（`models.py` / `models/`） |
+| `--no-fk` | 跳过导入 `models` 子模块与 SQLAlchemy 外键方向检查（纯静态 AST 模式） |
+
+**检查规则：**
+1. 任何跨模块引用都必须在当前模块的 `manifest.yaml` `depends_on` 中显式声明为直接依赖（不允许隐式依赖传递依赖）。
+2. 禁止反向依赖——若 `A` 声明了 `depends_on: [B]`，则 `B` 不能导入 `A` 或将 `ForeignKey` 指向 `A` 的表（如需扩展模型，应从 `A` 侧扩展）。
+3. `if TYPE_CHECKING:` 块内的导入同样受上述规则约束，不允许反向或未声明的跨模块类型导入。
+4. 默认会导入各模块的 `models` 子模块（不执行 bootstrap 钩子、不连接数据库），用于捕获不写 Python import 的字符串外键（如 `ForeignKey("other_table.id")`）。
+
+**示例：**
+
+```bash
+$ bedrock app check myapp
+✓ Checked 3 module(s), 2 file(s) (models); no dependency violations found.
+
+$ bedrock app check myapp.inventory myapp.billing --all
+```
+
+也可以在测试或 CI 脚本中直接调用 `from bedrock.module import check_dependencies`，返回 `DependencyCheckResult`。
+
+**退出码：**
+- `0` — 未发现依赖违规
+- `1` — 发现至少一处依赖违规
 
 ---
 
