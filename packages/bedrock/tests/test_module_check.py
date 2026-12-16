@@ -235,6 +235,48 @@ class TestCheckDependenciesImports:
         assert missing_result.ok is False
         assert missing_result.violations[0].rule == "manifest-error"
 
+    def test_missing_dotted_package_reports_manifest_error_and_continues(
+        self,
+        module_factory: ModuleFactory,
+    ) -> None:
+        valid_mod = module_factory(
+            "chk_dotted_ok",
+            manifest={"title": "Valid", "version": "1.0.0", "depends_on": ["missing_pkg.inventory"]},
+            models="OK = 1\n",
+        )
+
+        dep_result = check_dependencies([valid_mod], check_foreign_keys=False)
+        assert dep_result.ok is False
+        assert len(dep_result.violations) == 1
+        assert dep_result.violations[0].rule == "manifest-error"
+        assert dep_result.violations[0].module == "missing_pkg.inventory"
+
+        root_result = check_dependencies(["missing_pkg.inventory", valid_mod], check_foreign_keys=False)
+        assert root_result.ok is False
+        assert any(v.rule == "manifest-error" and v.module == "missing_pkg.inventory" for v in root_result.violations)
+        assert valid_mod in root_result.modules
+
+    def test_undiscovered_nested_bedrock_module_is_excluded_from_parent_scan(
+        self,
+        fake_package: Path,
+    ) -> None:
+        root = fake_package / "chk_nested_parent"
+        optional = root / "optional"
+        optional.mkdir(parents=True)
+        (root / "__init__.py").write_text("", encoding="utf-8")
+        (root / "manifest.yaml").write_text('title: Parent\nversion: "1.0.0"\n', encoding="utf-8")
+        (root / "models.py").write_text("PARENT = 1\n", encoding="utf-8")
+
+        (optional / "__init__.py").write_text("", encoding="utf-8")
+        (optional / "manifest.yaml").write_text('title: Optional\nversion: "1.0.0"\n', encoding="utf-8")
+        (optional / "entities.py").write_text("class Item:\n    pass\n", encoding="utf-8")
+        (optional / "models.py").write_text("from . import entities\n", encoding="utf-8")
+
+        result = check_dependencies(["chk_nested_parent"], all_files=True, check_foreign_keys=False)
+        assert result.ok is True
+        assert result.modules == ("chk_nested_parent",)
+        assert result.checked_files == 2
+
     def test_manifest_backed_target_outside_declared_graph_is_detected(
         self,
         module_factory: ModuleFactory,

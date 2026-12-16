@@ -111,7 +111,8 @@ def _discover_modules(
 
         try:
             manifest = load_manifest(import_path)
-        except InvalidManifestError as exc:
+            spec = find_spec(import_path)
+        except (InvalidManifestError, ModuleNotFoundError, ImportError, ValueError) as exc:
             failed.add(import_path)
             violations.append(
                 DependencyViolation(
@@ -125,7 +126,6 @@ def _discover_modules(
             )
             return
 
-        spec = find_spec(import_path)
         if spec is None or spec.origin is None:
             failed.add(import_path)
             violations.append(
@@ -254,7 +254,7 @@ def _target_depends_on(
             else:
                 try:
                     deps = load_manifest(current).depends_on
-                except InvalidManifestError:
+                except (InvalidManifestError, ModuleNotFoundError, ImportError, ValueError):
                     deps = []
             stack.extend(deps)
         visited.discard(target)
@@ -276,6 +276,16 @@ def _is_models_file(relative_path: Path) -> bool:
     return relative_path.name == "models.py" or "models" in relative_path.parts[:-1]
 
 
+def _has_nested_bedrock_module(package_dir: Path, file_path: Path) -> bool:
+    """Return whether ``file_path`` lies inside a nested manifest-backed Bedrock package."""
+    current = file_path.parent
+    while current != package_dir and current.is_relative_to(package_dir):
+        if (current / "manifest.yaml").is_file() and (current / "__init__.py").is_file():
+            return True
+        current = current.parent
+    return False
+
+
 def _collect_module_files(
     info: _ModuleInfo,
     dir_index: list[tuple[Path, str]],
@@ -289,6 +299,8 @@ def _collect_module_files(
         if any(part in _SKIP_DIRS or part.startswith(".") for part in rel.parts[:-1]):
             continue
         if _file_owner(path, dir_index) != info.name:
+            continue
+        if _has_nested_bedrock_module(info.package_dir, path):
             continue
         if all_files or _is_models_file(rel):
             files.append(path)
