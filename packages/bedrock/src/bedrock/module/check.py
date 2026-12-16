@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from .entities import ModuleManifest
 from .exc import InvalidManifestError
@@ -176,14 +176,90 @@ def _compute_reachable(modules: dict[str, _ModuleInfo]) -> dict[str, set[str]]:
     return reachable
 
 
-def _longest_known_module(dotted_name: str, known_modules: set[str]) -> str | None:
-    """Return the longest prefix of ``dotted_name`` present in ``known_modules``."""
-    candidate = dotted_name
-    while candidate:
-        if candidate in known_modules:
-            return candidate
-        candidate = candidate.rpartition(".")[0]
-    return None
+class _ModuleResolver:
+    """Resolve dotted import paths to the longest manifest-backed Bedrock module without importing packages."""
+
+    def __init__(self, known_modules: set[str]) -> None:
+        self._known = known_modules
+        self._top_locations: dict[str, tuple[Path, ...]] = {}
+        self._resolved: dict[str, str | None] = {}
+
+    def _get_top_locations(self, top_name: str) -> tuple[Path, ...]:
+        if top_name in self._top_locations:
+            return self._top_locations[top_name]
+        try:
+            spec = find_spec(top_name)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None or not spec.submodule_search_locations:
+            locations: tuple[Path, ...] = ()
+        else:
+            locations = tuple(Path(loc) for loc in spec.submodule_search_locations)
+        self._top_locations[top_name] = locations
+        return locations
+
+    def resolve(self, dotted_name: str) -> str | None:
+        """Return the longest prefix of ``dotted_name`` that is a known or manifest-backed Bedrock module."""
+        if not dotted_name:
+            return None
+        if dotted_name in self._resolved:
+            return self._resolved[dotted_name]
+
+        parts = dotted_name.split(".")
+        best: str | None = None
+        current_dirs: list[Path] = list(self._get_top_locations(parts[0]))
+
+        for index, part in enumerate(parts):
+            prefix = ".".join(parts[: index + 1])
+            if prefix in self._known:
+                best = prefix
+
+            if index > 0:
+                next_dirs: list[Path] = []
+                for base_dir in current_dirs:
+                    sub_dir = base_dir / part
+                    if sub_dir.is_dir():
+                        next_dirs.append(sub_dir)
+                current_dirs = next_dirs
+
+            for candidate_dir in current_dirs:
+                if (candidate_dir / "manifest.yaml").is_file() and (candidate_dir / "__init__.py").is_file():
+                    best = prefix
+                    break
+
+        self._resolved[dotted_name] = best
+        return best
+
+
+def _target_depends_on(
+    target: str,
+    src: str,
+    modules: dict[str, _ModuleInfo],
+    reachable: dict[str, set[str]],
+    external_reachable: dict[str, set[str]],
+) -> bool:
+    """Return whether ``target`` (in-graph or external) transitively depends on ``src``."""
+    if target in reachable:
+        return src in reachable[target]
+    if target not in external_reachable:
+        visited: set[str] = set()
+        stack: list[str] = [target]
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            if current in modules:
+                deps = modules[current].manifest.depends_on
+            else:
+                try:
+                    deps = load_manifest(current).depends_on
+                except InvalidManifestError:
+                    deps = []
+            stack.extend(deps)
+        visited.discard(target)
+        external_reachable[target] = visited
+    return src in external_reachable[target]
 
 
 def _file_owner(file_path: Path, dir_index: list[tuple[Path, str]]) -> str | None:
@@ -244,17 +320,18 @@ def _resolve_relative_base(current_package: str, level: int, node_module: str | 
 def _extract_imported_targets(
     tree: ast.AST,
     current_package: str,
-    known_modules: set[str],
+    resolver: _ModuleResolver,
 ) -> list[tuple[int, str, str]]:
-    """Extract ``(lineno, target_module, imported_path)`` for every reference to a known Bedrock module.
+    """Extract ``(lineno, target_module, imported_path)`` for every reference to a Bedrock module.
 
+    Identifies both modules in the discovered graph and external manifest-backed Bedrock modules.
     Walks the entire AST, including function bodies and ``if TYPE_CHECKING:`` blocks.
     """
     hits: list[tuple[int, str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                target = _longest_known_module(alias.name, known_modules)
+                target = resolver.resolve(alias.name)
                 if target is not None:
                     hits.append((node.lineno, target, alias.name))
         elif isinstance(node, ast.ImportFrom):
@@ -266,12 +343,12 @@ def _extract_imported_targets(
             for alias in node.names:
                 if base and alias.name != "*":
                     combined = f"{base}.{alias.name}"
-                    target = _longest_known_module(combined, known_modules)
+                    target = resolver.resolve(combined)
                     if target is not None:
                         hits.append((node.lineno, target, combined))
                         continue
                 if base:
-                    target = _longest_known_module(base, known_modules)
+                    target = resolver.resolve(base)
                     if target is not None:
                         hits.append((node.lineno, target, base))
     return hits
@@ -297,11 +374,12 @@ def _format_violation_detail(
 def _check_imports(
     modules: dict[str, _ModuleInfo],
     reachable: dict[str, set[str]],
+    resolver: _ModuleResolver,
+    external_reachable: dict[str, set[str]],
     *,
     all_files: bool,
 ) -> tuple[int, list[DependencyViolation]]:
     """Scan Python source files of ``modules`` for undeclared or reverse cross-module imports."""
-    known_modules = set(modules)
     dir_index = sorted(
         ((info.package_dir, name) for name, info in modules.items()),
         key=lambda item: len(item[0].parts),
@@ -337,7 +415,7 @@ def _check_imports(
 
             current_pkg = _package_for_file(name, info.package_dir, file_path)
             is_models = _is_models_file(rel)
-            for lineno, target, imported_path in _extract_imported_targets(tree, current_pkg, known_modules):
+            for lineno, target, imported_path in _extract_imported_targets(tree, current_pkg, resolver):
                 if target == name or target in direct_deps:
                     continue
                 dedupe_key = ("undeclared-import", name, target, location, lineno)
@@ -356,7 +434,7 @@ def _check_imports(
                             target=target,
                             imported_or_fk=imported_path,
                             is_models=is_models,
-                            is_reverse=name in reachable.get(target, set()),
+                            is_reverse=_target_depends_on(target, name, modules, reachable, external_reachable),
                         ),
                     )
                 )
@@ -364,9 +442,26 @@ def _check_imports(
     return checked_files, violations
 
 
+def _resolve_fk_target_table_key(fk: Any, metadata: Any) -> str:
+    """Resolve a foreign key's target table key in ``metadata.tables``, accounting for default schemas."""
+    from sqlalchemy.exc import NoReferencedColumnError, NoReferencedTableError
+
+    try:
+        return str(fk.column.table.key)
+    except (NoReferencedTableError, NoReferencedColumnError):
+        table_part = fk.target_fullname.rpartition(".")[0]
+        if metadata.schema and "." not in table_part:
+            qualified = f"{metadata.schema}.{table_part}"
+            if qualified in metadata.tables:
+                return qualified
+        return table_part
+
+
 def _check_foreign_keys(
     modules: dict[str, _ModuleInfo],
     reachable: dict[str, set[str]],
+    resolver: _ModuleResolver,
+    external_reachable: dict[str, set[str]],
 ) -> list[DependencyViolation]:
     """Import each module's ``models`` submodule and verify cross-module SQLAlchemy foreign keys."""
     from sqlalchemy import Table
@@ -374,7 +469,6 @@ def _check_foreign_keys(
     from ..database.base import BedrockModel
 
     violations: list[DependencyViolation] = []
-    known_modules = set(modules)
 
     for name in modules:
         try:
@@ -396,28 +490,30 @@ def _check_foreign_keys(
         table = mapper.local_table
         if not isinstance(table, Table) or BedrockModel.metadata.tables.get(table.key) is not table:
             continue
-        owner = _longest_known_module(mapper.class_.__module__, known_modules)
+        owner = resolver.resolve(mapper.class_.__module__)
         if owner is not None:
             table_owners[table.key] = owner
 
     for key, table in sorted(BedrockModel.metadata.tables.items()):
         declared = table.info.get("bedrock_module")
-        if isinstance(declared, str) and declared in known_modules:
+        if isinstance(declared, str) and resolver.resolve(declared) == declared:
             table_owners[key] = declared
 
-    seen_keys: set[tuple[str, str, str, str]] = set()
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
     for table_key, owner in sorted(table_owners.items()):
+        if owner not in modules:
+            continue
         table = BedrockModel.metadata.tables.get(table_key)
         if table is None:
             continue
         direct_deps = set(modules[owner].manifest.depends_on)
         for fk in sorted(table.foreign_keys, key=lambda item: (item.parent.name, item.target_fullname)):
-            target_table_key = fk.target_fullname.rpartition(".")[0]
+            target_table_key = _resolve_fk_target_table_key(fk, BedrockModel.metadata)
             target_owner = table_owners.get(target_table_key)
             if target_owner is None or target_owner == owner or target_owner in direct_deps:
                 continue
             location = f"{table_key}.{fk.parent.name} -> {fk.target_fullname}"
-            dedupe_key = (owner, target_owner, table_key, fk.target_fullname)
+            dedupe_key = (owner, target_owner, table_key, fk.parent.name, target_table_key)
             if dedupe_key in seen_keys:
                 continue
             seen_keys.add(dedupe_key)
@@ -433,7 +529,7 @@ def _check_foreign_keys(
                         target=target_owner,
                         imported_or_fk=f"Table '{table_key}' (column '{fk.parent.name}') references table '{target_table_key}' (owned by '{target_owner}')",
                         is_models=True,
-                        is_reverse=owner in reachable.get(target_owner, set()),
+                        is_reverse=_target_depends_on(target_owner, owner, modules, reachable, external_reachable),
                         is_fk=True,
                     ),
                 )
@@ -468,11 +564,20 @@ def check_dependencies(
     """
     modules, violations = _discover_modules(roots)
     reachable = _compute_reachable(modules)
-    checked_files, import_violations = _check_imports(modules, reachable, all_files=all_files)
+    resolver = _ModuleResolver(set(modules))
+    external_reachable: dict[str, set[str]] = {}
+
+    checked_files, import_violations = _check_imports(
+        modules,
+        reachable,
+        resolver,
+        external_reachable,
+        all_files=all_files,
+    )
     violations.extend(import_violations)
 
     if check_foreign_keys and modules:
-        violations.extend(_check_foreign_keys(modules, reachable))
+        violations.extend(_check_foreign_keys(modules, reachable, resolver, external_reachable))
 
     return DependencyCheckResult(
         roots=tuple(roots),

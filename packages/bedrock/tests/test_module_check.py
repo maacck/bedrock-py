@@ -235,6 +235,66 @@ class TestCheckDependenciesImports:
         assert missing_result.ok is False
         assert missing_result.violations[0].rule == "manifest-error"
 
+    def test_manifest_backed_target_outside_declared_graph_is_detected(
+        self,
+        module_factory: ModuleFactory,
+    ) -> None:
+        billing = module_factory(
+            "chk_ext_billing",
+            manifest={"title": "Billing", "version": "1.0.0"},
+            models="class Invoice:\n    pass\n",
+        )
+        inventory = module_factory(
+            "chk_ext_inventory",
+            manifest={"title": "Inventory", "version": "1.0.0"},
+            models=f"import {billing}.models\n",
+        )
+
+        # Only inventory is passed as root; billing is neither a root nor in depends_on.
+        result = check_dependencies([inventory], check_foreign_keys=False)
+        assert result.ok is False
+        assert len(result.violations) == 1
+        violation = result.violations[0]
+        assert violation.rule == "undeclared-import"
+        assert violation.module == inventory
+        assert violation.target_module == billing
+        assert "Undeclared dependency" in violation.detail
+
+    def test_manifest_backed_target_outside_graph_that_depends_on_root_is_reverse(
+        self,
+        module_factory: ModuleFactory,
+    ) -> None:
+        base = module_factory(
+            "chk_ext_rev_base",
+            manifest={"title": "Base", "version": "1.0.0"},
+            models="from chk_ext_rev_top.models import Top\n",
+        )
+        top = module_factory(
+            "chk_ext_rev_top",
+            manifest={"title": "Top", "version": "1.0.0", "depends_on": [base]},
+            models="class Top:\n    pass\n",
+        )
+
+        # Only base is passed as root; top is outside the graph yet depends on base.
+        result = check_dependencies([base], check_foreign_keys=False)
+        assert result.ok is False
+        assert len(result.violations) == 1
+        assert result.violations[0].target_module == top
+        assert "Reverse dependency" in result.violations[0].detail
+        assert f"Extend the model from '{top}' instead." in result.violations[0].detail
+
+    def test_undeclared_contrib_module_import_is_detected(self, module_factory: ModuleFactory) -> None:
+        mod = module_factory(
+            "chk_ext_contrib",
+            manifest={"title": "ContribConsumer", "version": "1.0.0"},
+            files={"service.py": "from bedrock.contrib.cache import cache\n"},
+        )
+
+        result = check_dependencies([mod], all_files=True, check_foreign_keys=False)
+        assert result.ok is False
+        assert len(result.violations) == 1
+        assert result.violations[0].target_module == "bedrock.contrib.cache"
+
 
 class TestCheckDependenciesForeignKeys:
     """SQLAlchemy metadata foreign-key direction checks."""
@@ -319,6 +379,50 @@ class TestCheckDependenciesForeignKeys:
         assert result.violations[0].rule == "undeclared-foreign-key"
         assert result.violations[0].module == mod_b
         assert result.violations[0].target_module == mod_a
+
+    def test_unqualified_foreign_key_with_metadata_default_schema_is_caught(
+        self,
+        module_factory: ModuleFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from bedrock.database.base import BedrockModel
+
+        monkeypatch.setattr(BedrockModel, "metadata", sa.MetaData(schema="app"))
+
+        mod_b = module_factory(
+            "chk_schema_b",
+            manifest={"title": "B", "version": "1.0.0"},
+            models=(
+                "from sqlalchemy import ForeignKey\n"
+                "from sqlalchemy.orm import Mapped, mapped_column\n"
+                "from bedrock.database import BedrockModel\n\n"
+                "class BSchemaEntry(BedrockModel):\n"
+                "    __tablename__ = 'chk_schema_b_entries'\n"
+                "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+                "    order_id: Mapped[int] = mapped_column(ForeignKey('chk_schema_a_orders.id'))\n"
+            ),
+        )
+        mod_a = module_factory(
+            "chk_schema_a",
+            manifest={"title": "A", "version": "1.0.0", "depends_on": [mod_b]},
+            models=(
+                "from sqlalchemy.orm import Mapped, mapped_column\n"
+                "from bedrock.database import BedrockModel\n\n"
+                "class ASchemaOrder(BedrockModel):\n"
+                "    __tablename__ = 'chk_schema_a_orders'\n"
+                "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+            ),
+        )
+
+        result = check_dependencies([mod_a])
+        assert result.ok is False
+        assert len(result.violations) == 1
+        violation = result.violations[0]
+        assert violation.rule == "undeclared-foreign-key"
+        assert violation.module == mod_b
+        assert violation.target_module == mod_a
+        assert "app.chk_schema_a_orders" in violation.detail
+        assert "Reverse dependency" in violation.detail
 
 
 class TestAppCheckCli:
