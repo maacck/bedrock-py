@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/spec/v1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Module dependency boundary checks (`bedrock app check` / `bedrock.module.check_dependencies`)**: Verify that cross-module Python imports (including inside `if TYPE_CHECKING:`) and SQLAlchemy foreign keys (including string `ForeignKey("table.id")` references) point only to direct `manifest.yaml` `depends_on` modules. Checks `models.py` / `models/` and foreign keys by default; pass `--all` to scan every Python file in each module or `--no-fk` for AST-only checking.
+
 ## [0.4.5] - 2026-12-16
 
 ### Changed

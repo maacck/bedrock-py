@@ -23,7 +23,7 @@ bedrock [OPTIONS] COMMAND [ARGS]
 | Group | Purpose |
 |-------|---------|
 | `bedrock run` | Run a module's own commands |
-| `bedrock app` | Read: `inspect`, `info`, `playbook`. Write: `install` |
+| `bedrock app` | Read: `inspect`, `check`, `info`, `playbook`. Write: `install` |
 | `bedrock db` | Status (read-only): `heads`, `current`, `check`, `history`. Write: `revision`, `upgrade`, `downgrade`, `adopt`, `init-ledger` |
 
 Only `run`, `app`, and `db` exist. The former `bedrock manage` group and `bedrock db uninstall` were removed.
@@ -64,6 +64,42 @@ $ bedrock app inspect myapp.users
 **Exit codes:**
 - `0` — All checks passed
 - `1` — Validation failed
+
+---
+
+### `bedrock app check`
+
+Check that cross-module Python imports and SQLAlchemy foreign keys respect the direct `depends_on` graph declared in `manifest.yaml`.
+
+```bash
+bedrock app check <import_path>... [--all] [--no-fk]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--all` | Check every Python file owned by each discovered module instead of only models files (`models.py` / `models/`) |
+| `--no-fk` | Skip importing `models` submodules and checking SQLAlchemy foreign-key directions (pure AST mode) |
+
+**Rules enforced:**
+1. Every cross-module reference must target a module listed directly in the current module's `manifest.yaml` `depends_on` (transitive dependencies are not sufficient).
+2. Reverse dependencies are rejected — when `A` declares `depends_on: [B]`, `B` cannot import `A` or point a `ForeignKey` at `A`'s tables (extend the model from `A` instead).
+3. Imports inside `if TYPE_CHECKING:` blocks are checked under the same rules.
+4. By default, each module's `models` submodule is imported (without executing bootstrap hooks or connecting to a database) so string `ForeignKey("other_table.id")` references are checked even without Python imports.
+
+**Example:**
+
+```bash
+$ bedrock app check myapp
+✓ Checked 3 module(s), 2 file(s) (models); no dependency violations found.
+
+$ bedrock app check myapp.inventory myapp.billing --all
+```
+
+Programmatic API: `from bedrock.module import check_dependencies` returns a `DependencyCheckResult` suitable for CI or pytest boundary tests.
+
+**Exit codes:**
+- `0` — No dependency violations found
+- `1` — One or more violations found
 
 ---
 

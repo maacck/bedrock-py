@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .check import DependencyCheckResult, DependencyViolation, ViolationRule, check_dependencies
 from .entities import AppConfig, ModuleLifecycleState, ModuleManifest
 from .exc import (
     AppRegistryNotReady,
@@ -20,6 +21,8 @@ from .registry import ModuleRegistry, apps
 __all__ = [
     "AppConfig",
     "AppRegistryNotReady",
+    "DependencyCheckResult",
+    "DependencyViolation",
     "DuplicateModuleError",
     "InvalidManifestError",
     "InvalidModuleCallableError",
@@ -31,8 +34,10 @@ __all__ = [
     "ModuleManifest",
     "ModuleRegistry",
     "ModuleStartupRollbackError",
+    "ViolationRule",
     "apps",
     "build_app_config",
+    "check_dependencies",
     "load_bootstrap",
     "load_manifest",
     "load_models",

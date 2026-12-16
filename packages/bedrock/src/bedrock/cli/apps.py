@@ -17,6 +17,7 @@ from rich.table import Table
 
 from bedrock.utils import inspect_func
 
+from ..module.check import check_dependencies
 from ..module.entities import AppConfig
 from ..module.exc import InvalidManifestError, InvalidModuleCallableError, ModuleError
 from ..module.manifest import build_app_config, load_manifest
@@ -502,6 +503,84 @@ def install(
 
     for module in modules:
         _install_module(console, module, manager)
+
+
+def _format_violation_location(location: str, line: int | None) -> str:
+    """Format a violation location relative to the current working directory when possible."""
+    display = location
+    path = Path(location)
+    if path.is_absolute():
+        try:
+            display = str(path.relative_to(Path.cwd()))
+        except ValueError:
+            display = location
+    if line is not None:
+        return f"{display}:{line}"
+    return display
+
+
+@apps.command()
+def check(
+    import_paths: Annotated[
+        list[str],
+        typer.Argument(help="Root Bedrock module import path(s) to check, e.g., 'myapp' or 'myapp.a myapp.b'."),
+    ],
+    all_files: Annotated[
+        bool,
+        typer.Option("--all", help="Check every Python file in each module instead of only models files."),
+    ] = False,
+    no_fk: Annotated[
+        bool,
+        typer.Option("--no-fk", help="Skip importing models and checking SQLAlchemy foreign-key directions."),
+    ] = False,
+) -> None:
+    """Check that cross-module imports and foreign keys match manifest ``depends_on``.
+
+    By default, scans each discovered module's ``models.py`` / ``models/`` files and
+    cross-module SQLAlchemy foreign keys. Pass ``--all`` to scan every Python file in
+    each module. Direct ``depends_on`` declarations are required for every cross-module
+    reference, including imports inside ``if TYPE_CHECKING:`` blocks.
+
+    Examples::
+
+        bedrock app check myapp
+        bedrock app check myapp.inventory myapp.billing --all
+        bedrock app check myapp --no-fk
+
+    Raises:
+        typer.Exit: With exit code 1 if any dependency violation is found.
+    """
+    console = Console()
+    result = check_dependencies(import_paths, all_files=all_files, check_foreign_keys=not no_fk)
+    scope = "all files" if all_files else "models"
+
+    if result.ok:
+        console.print(
+            f"[bold green]✓[/bold green] Checked {len(result.modules)} module(s), "
+            f"{result.checked_files} file(s) ({scope}); no dependency violations found."
+        )
+        return
+
+    table = Table(title="Dependency Violations", show_lines=True)
+    table.add_column("Module", style="bold cyan", no_wrap=True)
+    table.add_column("Rule", style="yellow", no_wrap=True)
+    table.add_column("Location", style="white")
+    table.add_column("Detail", style="red")
+
+    for violation in result.violations:
+        table.add_row(
+            escape(violation.module),
+            escape(violation.rule),
+            escape(_format_violation_location(violation.location, violation.line)),
+            escape(violation.detail),
+        )
+
+    console.print(table)
+    console.print(
+        f"\n[bold red]✗[/bold red] Found {len(result.violations)} violation(s) "
+        f"across {len(result.modules)} module(s) ({scope})."
+    )
+    raise typer.Exit(1)
 
 
 __all__ = ["apps"]

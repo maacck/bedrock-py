@@ -96,6 +96,18 @@ Checks the manifest, module loading, bootstrap and models availability, and opti
 
 ---
 
+## bedrock app check
+
+Check cross-module import and SQLAlchemy foreign-key boundaries against `manifest.yaml` `depends_on`.
+
+```bash
+bedrock app check <import_path>... [--all] [--no-fk]
+```
+
+By default, checks models files (`models.py` / `models/`) and SQLAlchemy cross-module foreign keys; pass `--all` to check every Python file in each module, or `--no-fk` for AST-only checking. Requires direct `depends_on` declarations and rejects `if TYPE_CHECKING:` reverse imports. Exits nonzero on violations.
+
+---
+
 ## bedrock app playbook
 
 Read documentation from a module's playbook/ directory.
