@@ -9,12 +9,20 @@ from typing import TYPE_CHECKING
 
 from anyio import CancelScope, CapacityLimiter, to_thread
 from anyio.lowlevel import RunVar
-from bedrock.database import db
 from bedrock.di import container
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 if TYPE_CHECKING:
+    from bedrock.database import DatabaseManager
     from sqlalchemy.orm import Session
+
+
+def _get_db() -> "DatabaseManager":
+    """Import and return Bedrock's process-wide database manager on first use."""
+    from bedrock.database import db
+
+    return db
+
 
 _REQUEST_TYPES = frozenset({"http", "websocket"})
 _CLEANUP_THREAD_TOKENS = 40
@@ -110,7 +118,7 @@ class DbSessionMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        with db.session_scope() as session:
+        with _get_db().session_scope() as session:
             try:
                 await self.app(scope, receive, send)
             finally:
@@ -155,7 +163,7 @@ class AsyncDbSessionMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        async with db.asession_scope() as session:
+        async with _get_db().asession_scope() as session:
             try:
                 await self.app(scope, receive, send)
             finally:

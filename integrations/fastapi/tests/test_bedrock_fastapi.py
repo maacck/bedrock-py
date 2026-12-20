@@ -1,5 +1,8 @@
 """Behavior of the bedrock-fastapi middleware and exception handler inside a FastAPI app."""
 
+import json
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -351,3 +354,13 @@ def test_exception_handler_leaves_websocket_errors_unanswered(tmp_path: Path) ->
     with TestClient(app) as client, pytest.raises(ItemNotFound):
         with client.websocket_connect("/ws") as connection:
             connection.receive()
+
+
+def test_import_bedrock_fastapi_skips_cli_migration_and_database() -> None:
+    """Importing ``bedrock_fastapi`` must not eagerly pull in CLI tools, Alembic, Pygments, or SQLAlchemy."""
+    code = "import json, sys\nimport bedrock_fastapi\nprint(json.dumps(sorted(sys.modules.keys())))\n"
+    output = subprocess.check_output([sys.executable, "-c", code], text=True)
+    modules: list[str] = json.loads(output)
+    forbidden = ("alembic", "mako", "pygments", "typer", "click", "rich", "sqlalchemy", "bedrock.database")
+    leaked = [m for m in modules if any(m == pkg or m.startswith(f"{pkg}.") for pkg in forbidden)]
+    assert leaked == [], f"Unexpected eagerly imported modules: {leaked}"
