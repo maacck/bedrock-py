@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ConfigDict, Field, PrivateAttr, computed_field, model_validator
-from typer import Typer
 
 from ..constants import StrEnum
 from ..entities import BedrockEntity
 from ..utils.lazyload import load_string
 from .exc import ModuleLifecycleError
+
+if TYPE_CHECKING:
+    from typer import Typer
 
 
 class ModuleManifest(BedrockEntity):
@@ -132,6 +134,8 @@ class AppConfig(BedrockEntity):
             return None
 
         try:
+            from typer import Typer
+
             # Resolve relative paths like 'commands:app' to fully qualified paths
             # like 'bedrock_example.commands:app'
             module_part, _class_part = self.manifest.commands.split(":", 1)

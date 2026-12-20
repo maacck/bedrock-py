@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/spec/v1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Runtime import footprint**: `bedrock.module.entities` now imports `typer` lazily inside `AppConfig.commands()`, and `bedrock.database` / `bedrock.database.migration` now expose migration symbols lazily via module `__getattr__`. Runtime imports of `bedrock` and `bedrock.database` no longer eagerly load `typer`, `click`, `alembic`, `mako`, or `pygments`.
+
 ## [0.4.6] - 2026-12-16
 
 ### Added

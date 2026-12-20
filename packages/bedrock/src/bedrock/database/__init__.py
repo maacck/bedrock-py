@@ -1,7 +1,8 @@
+from typing import TYPE_CHECKING, Any
+
 from .base import BedrockModel
 from .config import DatabaseConfigurationError, DbSettings
 from .manager import DatabaseManager, DatabaseNotConfiguredError, db
-from .migration import BranchRevisionStatus, MigrationError, MigrationsManager
 from .query import (
     BasePageInfo,
     BasePager,
@@ -39,6 +40,23 @@ from .query import (
     search_select,
 )
 from .session_factory import AsyncSessionFactory, SessionAlreadyBoundError, SessionFactory, SessionNotBoundError
+
+if TYPE_CHECKING:
+    from .migration import BranchRevisionStatus, MigrationError, MigrationsManager
+
+_MIGRATION_EXPORTS = frozenset({"BranchRevisionStatus", "MigrationError", "MigrationsManager"})
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose migration symbols so runtime database imports do not pull in Alembic."""
+    if name in _MIGRATION_EXPORTS:
+        from . import migration
+
+        value = getattr(migration, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AsyncSessionFactory",
