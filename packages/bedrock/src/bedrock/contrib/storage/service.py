@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import quote, urlencode, urlparse, urlunparse
+from urllib.parse import quote, urlencode
 
 from pydantic_settings import BaseSettings
 
@@ -182,12 +182,7 @@ class StorageService:
         Args:
             backend_name: Backend identifier (``"local"``, ``"s3"``).
             settings: Optional settings instance. If ``None``, the backend's
-                default settings (env-driven) are used. When the active
-                backend's settings carry a CDN origin (``cdn_base_url``, e.g.
-                on :class:`~bedrock.contrib.storage.S3StorageSettings`), the
-                hosts of URLs from :meth:`get_access_url` and
-                :meth:`get_preview_url` are rewritten to it (query params
-                kept); :meth:`generate_presigned_url` is never rewritten.
+                default settings (env-driven) are used.
 
         Returns:
             The newly configured backend instance. A backend it replaces stays open until :meth:`close`.
@@ -338,6 +333,15 @@ class StorageService:
         key = normalize_storage_key(storage_key)
         return self.get_backend().delete(key)
 
+    def resolve_key(self, storage_key: str) -> str:
+        """Return the active backend's physical object key for ``storage_key``.
+
+        Normalizes and validates ``storage_key`` before delegating to the
+        backend (e.g. prepending ``S3StorageSettings.path_prefix`` on S3).
+        """
+        key = normalize_storage_key(storage_key)
+        return self.get_backend().resolve_key(key)
+
     def generate_presigned_url(
         self,
         storage_key: str,
@@ -365,8 +369,7 @@ class StorageService:
             provider_headers: Backend-specific headers signed verbatim (e.g.
                 ``{"x-amz-checksum-type": "FULL_OBJECT"}``). Names are returned lowercased.
 
-        Never rewritten by CDN; backends without support raise
-        StorageUrlUnsupportedError.
+        Backends without URL support raise StorageUrlUnsupportedError.
 
         Raises:
             StorageError: On invalid arguments or a header the backend refuses to sign.
@@ -404,7 +407,7 @@ class StorageService:
         """Deprecated: use :meth:`generate_presigned_url`, which also returns the headers to send.
 
         Return ``endpoint?query`` of an unconditioned presigned request for
-        ``method`` (``GET``/``PUT``). Never rewritten by CDN.
+        ``method`` (``GET``/``PUT``).
         """
         warnings.warn(
             "storage.get_signed_url() is deprecated; use storage.generate_presigned_url() instead.",
@@ -417,50 +420,32 @@ class StorageService:
         return f"{presigned.endpoint}?{urlencode(presigned.query_params, quote_via=quote, safe='-_.~')}"
 
     def get_access_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
-        """Return a direct access (download) URL, rewritten through the CDN when configured.
+        """Return a direct access (download) URL.
 
-        Signed unless the resolved ACL is public (``public-read`` /
-        ``public-read-write``).
+        Public ACLs (``public-read`` / ``public-read-write``) return an
+        unsigned public URL when configured on the backend, falling back to a
+        signed URL otherwise. Non-public or unset ACLs always return a signed
+        URL.
         """
         self._validate_expires_in(expires_in)
         key = normalize_storage_key(storage_key)
-        url = self.get_backend().get_access_url(key, acl=acl, expires_in=expires_in)
-        return self._rewrite_with_cdn(url)
+        return self.get_backend().get_access_url(key, acl=acl, expires_in=expires_in)
 
     def get_preview_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
-        """Return an inline preview URL, rewritten through the CDN when configured.
+        """Return an inline preview URL.
 
-        Signed unless the resolved ACL is public.
+        Signed with ``ResponseContentDisposition=inline`` unless the resolved
+        ACL is public and the backend has an unsigned public URL configured.
         """
         self._validate_expires_in(expires_in)
         key = normalize_storage_key(storage_key)
-        url = self.get_backend().get_preview_url(key, acl=acl, expires_in=expires_in)
-        return self._rewrite_with_cdn(url)
+        return self.get_backend().get_preview_url(key, acl=acl, expires_in=expires_in)
 
     @staticmethod
     def _validate_expires_in(expires_in: int) -> None:
         """Reject non-positive, non-int, or bool ``expires_in`` values before delegation."""
         if not isinstance(expires_in, int) or isinstance(expires_in, bool) or expires_in <= 0:
             raise StorageError(msg=f"expires_in must be a positive integer, got {expires_in!r}.")
-
-    def _rewrite_with_cdn(self, url: str) -> str:
-        """Replace the URL host with the CDN origin from the active backend's settings, keeping path and query."""
-        settings = getattr(self.get_backend(), "settings", None)
-        cdn_base_url = getattr(settings, "cdn_base_url", None) if settings is not None else None
-        if not cdn_base_url:
-            return url
-        parsed = urlparse(url)
-        cdn = urlparse(cdn_base_url)
-        return urlunparse(
-            (
-                cdn.scheme or parsed.scheme,
-                cdn.netloc or parsed.netloc,
-                parsed.path,
-                parsed.params,
-                parsed.query,
-                parsed.fragment,
-            )
-        )
 
 
 storage = StorageService()

@@ -101,6 +101,11 @@ class StubBackend(StorageBackend):
     def exists(self, storage_key: str) -> bool:
         return storage_key in self.objects
 
+    def resolve_key(self, storage_key: str) -> str:
+        prefix = getattr(self._settings, "path_prefix", "")
+        stripped = prefix.strip("/") if prefix else ""
+        return f"{stripped}/{storage_key}" if stripped else storage_key
+
     def generate_presigned_url(
         self,
         storage_key: str,
@@ -344,17 +349,37 @@ def test_upload_passes_acl(svc: StorageService) -> None:
     assert svc.get_backend().seen_keys == ["a.txt"]  # type: ignore[attr-defined]
 
 
-def test_cdn_rewrites_access_and_preview_urls() -> None:
-    """A settings-level cdn_base_url rewrites the host of access/preview URLs only, preserving query params."""
+def test_resolve_key_normalizes_and_delegates() -> None:
+    """resolve_key() validates/normalizes before delegating to the active backend."""
     service = StorageService()
     register_backend("stub", StubBackend)
-    service.configure("stub", settings=SimpleNamespace(cdn_base_url="https://cdn.example.com"))
+    with pytest.raises(StorageBackendNotConfiguredError):
+        service.resolve_key("a/b.txt")
+    service.configure("stub", settings=SimpleNamespace(path_prefix="/media/prod/"))
+    try:
+        assert service.resolve_key("/a//b.txt") == "media/prod/a/b.txt"
+        with pytest.raises(StorageKeyError):
+            service.resolve_key("../bad")
+    finally:
+        service.close()
+
+
+def test_url_methods_do_not_rewrite_hosts() -> None:
+    """StorageService delegates access/preview URLs verbatim without host rewriting."""
+    service = StorageService()
+    register_backend("stub", StubBackend)
+    service.configure(
+        "stub",
+        settings=SimpleNamespace(
+            cdn_base_url="https://cdn.example.com",
+            public_base_url="https://assets.example.com",
+        ),
+    )
     try:
         access = service.get_access_url("a/b.txt")
-        assert access.startswith("https://cdn.example.com/a/b.txt")
-        assert "expires=" in access
+        assert access.startswith("https://signed.example.com/a/b.txt")
         preview = service.get_preview_url("a/b.txt")
-        assert preview.startswith("https://cdn.example.com/a/b.txt")
+        assert preview.startswith("https://signed.example.com/a/b.txt")
         presigned = service.generate_presigned_url("a/b.txt", method="PUT", expires_in=60)
         assert presigned.endpoint == "https://signed.example.com/a/b.txt"
     finally:

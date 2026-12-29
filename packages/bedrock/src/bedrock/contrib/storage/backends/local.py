@@ -57,6 +57,11 @@ class LocalBackend(StorageBackend):
         """Return the settings used to configure this backend."""
         return self._settings
 
+    def resolve_key(self, storage_key: str) -> str:
+        """Return the backend-relative POSIX key after verifying root containment."""
+        self._path(storage_key)
+        return storage_key
+
     def _path(self, storage_key: str) -> Path:
         """Return the absolute on-disk path for ``storage_key``, enforcing containment.
 

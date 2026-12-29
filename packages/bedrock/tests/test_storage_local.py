@@ -31,6 +31,14 @@ def test_key_escaping_root_raises(tmp_path: Path) -> None:
     backend = LocalBackend(settings=LocalStorageSettings(base_dir=str(tmp_path)))
     with pytest.raises(StorageKeyError):
         backend.upload("../escape.txt", b"x")
+    with pytest.raises(StorageKeyError):
+        backend.resolve_key("../escape.txt")
+
+
+def test_resolve_key_returns_normalized_relative_key(svc: StorageService) -> None:
+    """resolve_key() returns the normalized POSIX key on the local backend."""
+    assert svc.resolve_key("a/b.txt") == "a/b.txt"
+    assert svc.resolve_key("/a//b.txt") == "a/b.txt"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="backslash is a path separator only on Windows")

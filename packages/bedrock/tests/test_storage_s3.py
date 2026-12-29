@@ -22,6 +22,7 @@ import pytest
 import requests
 from bedrock.contrib.storage import (
     S3StorageSettings,
+    StorageConnectionError,
     StorageError,
     StorageListEntry,
     StorageObjectNotFoundError,
@@ -106,7 +107,8 @@ def _configured_service(
     endpoint_url: str,
     *,
     default_acl: str | None = None,
-    cdn_base_url: str | None = None,
+    public_base_url: str | None = None,
+    allow_unsigned_endpoint_url: bool = False,
     **overrides: Any,
 ) -> StorageService:
     """Build a fresh service + bucket against the moto server."""
@@ -122,7 +124,8 @@ def _configured_service(
             access_key_id=_AWS_ACCESS_KEY_ID,
             secret_access_key=_AWS_SECRET_ACCESS_KEY,
             default_acl=default_acl,
-            cdn_base_url=cdn_base_url,
+            public_base_url=public_base_url,
+            allow_unsigned_endpoint_url=allow_unsigned_endpoint_url,
             **overrides,
         ),
     )
@@ -375,53 +378,120 @@ def test_upload_invalid_acl_raises(svc: StorageService) -> None:
 
 
 def test_get_access_url(svc: StorageService, moto_server: str) -> None:
-    """get_access_url() is signed by default and unsigned with a public acl (A6)."""
+    """Without public_base_url, get_access_url() returns a SigV4 presigned GET even for public ACLs."""
     svc.upload("a.txt", b"x")
     signed = svc.get_access_url("a.txt", expires_in=300)
     assert signed.startswith(moto_server)
     assert "X-Amz-Expires=300" in signed
-    public = svc.get_access_url("a.txt", acl="public-read", expires_in=300)
-    assert "X-Amz-Expires" not in public
-    assert "test-bucket" in public
+    assert requests.get(signed, timeout=10).content == b"x"
+
+    for public_acl in ("public-read", "public-read-write"):
+        fallback = svc.get_access_url("a.txt", acl=public_acl, expires_in=300)
+        assert fallback.startswith(moto_server)
+        assert "X-Amz-Expires=300" in fallback
+        assert requests.get(fallback, timeout=10).content == b"x"
 
 
 def test_get_preview_url(svc: StorageService, moto_server: str) -> None:
-    """get_preview_url() requests inline disposition; signed when private, unsigned when public."""
+    """get_preview_url() signs with inline disposition unless public_base_url serves an unsigned public ACL."""
     svc.upload("p.png", b"\x89PNG")
     signed = svc.get_preview_url("p.png", expires_in=300)
     assert signed.startswith(moto_server)
     assert "response-content-disposition=inline" in signed
-    public = svc.get_preview_url("p.png", acl="public-read", expires_in=300)
-    assert "X-Amz-Expires" not in public
-    assert "response-content-disposition=inline" in public
+    assert "X-Amz-Expires=300" in signed
 
+    fallback = svc.get_preview_url("p.png", acl="public-read", expires_in=300)
+    assert fallback.startswith(moto_server)
+    assert "X-Amz-Expires=300" in fallback
+    assert "response-content-disposition=inline" in fallback
 
-def test_cdn_rewrites_urls(moto_server: str) -> None:
-    """CDN rewriting applies to access/preview URLs, never signed URLs (A5)."""
-    service = _configured_service(moto_server, cdn_base_url="https://cdn.example.com")
+    service = _configured_service(moto_server, public_base_url="https://assets.admonix.cloud")
     try:
-        service.upload("c.txt", b"x")
-        assert service.get_access_url("c.txt").startswith("https://cdn.example.com/")
-        assert service.get_preview_url("c.txt").startswith("https://cdn.example.com/")
-        presigned = service.generate_presigned_url("c.txt")
-        assert presigned.endpoint.startswith(moto_server)
-        assert "test-bucket" in presigned.endpoint
+        public = service.get_preview_url("p.png", acl="public-read", expires_in=300)
+        assert public == "https://assets.admonix.cloud/p.png"
+        assert "X-Amz-Expires" not in public
+        assert _BUCKET not in public
+        assert "response-content-disposition" not in public
+    finally:
+        service.close()
+        _reset_bucket(moto_server)
+
+
+@pytest.mark.parametrize("addressing_style", ["auto", "path", "virtual"])
+@pytest.mark.parametrize("public_acl", ["public-read", "public-read-write"])
+def test_public_base_url_for_public_acls(moto_server: str, addressing_style: str, public_acl: str) -> None:
+    """Public ACLs use public_base_url + resolved key with no bucket segment regardless of addressing_style."""
+    service = _configured_service(
+        moto_server,
+        public_base_url="https://assets.admonix.cloud/",
+        path_prefix="/media/prod/",
+        addressing_style=addressing_style,
+    )
+    try:
+        assert service.get_access_url("c.txt", acl=public_acl) == "https://assets.admonix.cloud/media/prod/c.txt"
+        assert service.get_preview_url("c.txt", acl=public_acl) == "https://assets.admonix.cloud/media/prod/c.txt"
+    finally:
+        service.close()
+        _reset_bucket(moto_server)
+
+
+def test_public_base_url_subpath_encoding_and_private_isolation(moto_server: str) -> None:
+    """public_base_url keeps subpaths and encodes keys; private/presigned URLs always stay on endpoint_url."""
+    service = _configured_service(
+        moto_server,
+        public_base_url="https://assets.admonix.cloud/cdn/",
+        path_prefix="/media/prod/",
+    )
+    try:
+        service.upload("dir/hello world.txt", b"secret")
+        assert service.resolve_key("dir/hello world.txt") == "media/prod/dir/hello world.txt"
+        assert (
+            service.get_access_url("dir/hello world.txt", acl="public-read")
+            == "https://assets.admonix.cloud/cdn/media/prod/dir/hello%20world.txt"
+        )
+
+        for non_public_acl in (None, "private", "authenticated-read"):
+            signed = service.get_access_url("dir/hello world.txt", acl=non_public_acl, expires_in=300)
+            assert signed.startswith(moto_server)
+            assert "assets.admonix.cloud" not in signed
+            assert "X-Amz-Expires=300" in signed
+            assert requests.get(signed, timeout=10).content == b"secret"
+
+        for method in ("GET", "PUT"):
+            presigned = service.generate_presigned_url("dir/hello world.txt", method=method)
+            assert presigned.endpoint.startswith(moto_server)
+            assert "assets.admonix.cloud" not in presigned.endpoint
     finally:
         service.close()
         _reset_bucket(moto_server)
 
 
 def test_default_acl_drives_upload_and_urls(moto_server: str) -> None:
-    """Bucket-level default_acl applies when no explicit acl is passed (A6)."""
-    service = _configured_service(moto_server, default_acl="public-read")
+    """Bucket-level default_acl applies when no explicit acl is passed."""
+    service = _configured_service(
+        moto_server,
+        default_acl="public-read",
+        public_base_url="https://assets.admonix.cloud",
+    )
     try:
         service.upload("d.txt", b"x")  # no explicit acl -> default applies
         assert service.download("d.txt") == b"x"
-        assert "X-Amz-Expires" not in service.get_access_url("d.txt")
-        explicit = service.get_access_url("d.txt", acl="private")  # explicit wins -> signed
+        assert service.get_access_url("d.txt") == "https://assets.admonix.cloud/d.txt"
+        explicit = service.get_access_url("d.txt", acl="private")  # explicit wins -> signed on endpoint
+        assert explicit.startswith(moto_server)
         assert "X-Amz-Expires" in explicit
     finally:
         service.close()
+        _reset_bucket(moto_server)
+
+    fallback_service = _configured_service(moto_server, default_acl="public-read")
+    try:
+        fallback_service.upload("d.txt", b"x")
+        fallback = fallback_service.get_access_url("d.txt")
+        assert fallback.startswith(moto_server)
+        assert "X-Amz-Expires" in fallback
+    finally:
+        fallback_service.close()
         _reset_bucket(moto_server)
 
 
@@ -472,19 +542,78 @@ def test_path_prefix_scopes_every_operation(moto_server: str) -> None:
         _reset_bucket(moto_server)
 
 
-def test_public_url_includes_path_prefix(moto_server: str) -> None:
-    """Unsigned public URLs carry the prefix too."""
-    service = _configured_service(moto_server, default_acl="public-read", path_prefix="media")
+def test_allow_unsigned_endpoint_url_fallback(moto_server: str) -> None:
+    """allow_unsigned_endpoint_url enables bare endpoint URLs for public ACLs only when public_base_url is unset."""
+    service = _configured_service(
+        moto_server,
+        allow_unsigned_endpoint_url=True,
+        path_prefix="media",
+    )
     try:
         service.upload("p.txt", b"x")
-        assert service.get_access_url("p.txt") == f"{moto_server}/{_BUCKET}/media/p.txt"
+        assert service.get_access_url("p.txt", acl="public-read") == f"{moto_server}/{_BUCKET}/media/p.txt"
+        assert service.get_preview_url("p.txt", acl="public-read") == f"{moto_server}/{_BUCKET}/media/p.txt"
+        for acl in (None, "private"):
+            signed = service.get_access_url("p.txt", acl=acl)
+            assert signed.startswith(moto_server)
+            assert "X-Amz-Expires" in signed
     finally:
         service.close()
         _reset_bucket(moto_server)
 
+    preferred = _configured_service(
+        moto_server,
+        allow_unsigned_endpoint_url=True,
+        public_base_url="https://assets.admonix.cloud",
+        path_prefix="media",
+    )
+    try:
+        assert preferred.get_access_url("p.txt", acl="public-read") == "https://assets.admonix.cloud/media/p.txt"
+    finally:
+        preferred.close()
+        _reset_bucket(moto_server)
+
+
+def test_public_base_url_validation_and_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """public_base_url is validated at configure() and env vars bind to S3StorageSettings."""
+    empty = StorageService()
+    backend = empty.configure("s3", settings=S3StorageSettings(bucket_name=_BUCKET, public_base_url="   "))
+    try:
+        assert backend._public_base_url is None  # type: ignore[attr-defined]
+    finally:
+        empty.close()
+
+    for bad_url in ("assets.admonix.cloud", "ftp://assets.admonix.cloud", "https://x.com?a=1", "https://x.com#frag"):
+        with pytest.raises(StorageConnectionError, match="public_base_url"):
+            StorageService().configure("s3", settings=S3StorageSettings(bucket_name=_BUCKET, public_base_url=bad_url))
+
+    monkeypatch.setenv("STORAGE_S3_BUCKET_NAME", _BUCKET)
+    monkeypatch.setenv("STORAGE_S3_PUBLIC_BASE_URL", "https://assets.admonix.cloud")
+    monkeypatch.setenv("STORAGE_S3_ALLOW_UNSIGNED_ENDPOINT_URL", "true")
+    settings = S3StorageSettings()
+    assert settings.public_base_url == "https://assets.admonix.cloud"
+    assert settings.allow_unsigned_endpoint_url is True
+
+
+def test_resolve_key_with_and_without_path_prefix(moto_server: str) -> None:
+    """resolve_key() normalizes and prepends path_prefix when configured."""
+    plain = _configured_service(moto_server)
+    try:
+        assert plain.resolve_key("/a//b.txt") == "a/b.txt"
+    finally:
+        plain.close()
+        _reset_bucket(moto_server)
+
+    prefixed = _configured_service(moto_server, path_prefix="/media/prod/")
+    try:
+        assert prefixed.resolve_key("/a//b.txt") == "media/prod/a/b.txt"
+    finally:
+        prefixed.close()
+        _reset_bucket(moto_server)
+
 
 def test_addressing_style_and_signature_version_reach_client() -> None:
-    """Settings are forwarded to botocore; virtual style puts the bucket in the public URL host."""
+    """Settings are forwarded to botocore; virtual style puts the bucket in the unsigned endpoint URL host."""
     from bedrock.contrib.storage.backends.s3 import S3Backend
 
     backend = S3Backend(
@@ -495,15 +624,31 @@ def test_addressing_style_and_signature_version_reach_client() -> None:
             secret_access_key=_AWS_SECRET_ACCESS_KEY,
             addressing_style="virtual",
             signature_version="s3",
+            allow_unsigned_endpoint_url=True,
         )
     )
     try:
         config = backend._client.meta.config
         assert config.s3["addressing_style"] == "virtual"
         assert config.signature_version == "s3"
-        assert backend._plain_url("k.txt") == f"https://{_BUCKET}.s3.example.com/k.txt"
+        assert backend.get_access_url("k.txt", acl="public-read") == f"https://{_BUCKET}.s3.example.com/k.txt"
     finally:
         backend.close()
+
+    with_public = S3Backend(
+        S3StorageSettings(
+            bucket_name=_BUCKET,
+            endpoint_url="https://s3.example.com",
+            access_key_id=_AWS_ACCESS_KEY_ID,
+            secret_access_key=_AWS_SECRET_ACCESS_KEY,
+            addressing_style="virtual",
+            public_base_url="https://assets.admonix.cloud",
+        )
+    )
+    try:
+        assert with_public.get_access_url("k.txt", acl="public-read") == "https://assets.admonix.cloud/k.txt"
+    finally:
+        with_public.close()
 
 
 def test_invalid_addressing_style_rejected() -> None:

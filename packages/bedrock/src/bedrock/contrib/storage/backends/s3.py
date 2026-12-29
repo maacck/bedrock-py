@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote, urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -79,11 +79,19 @@ class S3StorageSettings(BaseSettings):
     access_key_id: str | None = None
     secret_access_key: str | None = None
     session_token: str | None = None
+    #: S3 API endpoint used for boto3 API calls and SigV4 presigned URLs
+    #: (and unsigned endpoint URLs only when ``allow_unsigned_endpoint_url`` is True).
     endpoint_url: str | None = None
     default_acl: str | None = None
-    #: CDN origin (e.g. "https://cdn.example.com") for access/preview URL host
-    #: rewriting; see StorageService.configure.
-    cdn_base_url: str | None = None
+    #: Public origin (e.g. "https://assets.example.com") for unsigned URLs of
+    #: public-read / public-read-write objects. Never used for API calls or
+    #: presigned URLs.
+    public_base_url: str | None = None
+    #: Allow unsigned URLs built directly from ``endpoint_url`` when a public
+    #: ACL is requested and ``public_base_url`` is unset (legacy AWS/COS buckets).
+    #: Disabled by default so unconfigured public domains safely fall back to
+    #: SigV4 presigned GET URLs.
+    allow_unsigned_endpoint_url: bool = False
     #: Key prefix every object lives under (e.g. "media/prod"); keys seen by callers exclude it.
     path_prefix: str = ""
     #: ``virtual`` needs a DNS-compatible bucket name; ``auto`` lets boto3 choose.
@@ -106,6 +114,24 @@ class S3Backend(StorageBackend):
             raise StorageConnectionError(
                 msg=f"Invalid default_acl '{self._settings.default_acl}'. Supported canned ACLs: {allowed}."
             )
+        raw_public_base = (self._settings.public_base_url or "").strip().rstrip("/")
+        if raw_public_base:
+            parsed_public = urlparse(raw_public_base)
+            if (
+                parsed_public.scheme not in ("http", "https")
+                or not parsed_public.netloc
+                or parsed_public.query
+                or parsed_public.fragment
+            ):
+                raise StorageConnectionError(
+                    msg=(
+                        f"Invalid public_base_url '{self._settings.public_base_url}'. "
+                        "Expected an http(s) origin without query or fragment (e.g. 'https://assets.example.com')."
+                    )
+                )
+            self._public_base_url: str | None = raw_public_base
+        else:
+            self._public_base_url = None
         import boto3  # deferred import: boto3 is an optional dependency
         from botocore.config import Config
 
@@ -133,8 +159,8 @@ class S3Backend(StorageBackend):
         """Return the settings used to configure this backend."""
         return self._settings
 
-    def _key(self, storage_key: str) -> str:
-        """Map a caller-visible key to the physical object key."""
+    def resolve_key(self, storage_key: str) -> str:
+        """Map a caller-visible normalized key to the physical S3 object key (including ``path_prefix``)."""
         return f"{self._prefix}{storage_key}"
 
     @staticmethod
@@ -182,14 +208,18 @@ class S3Backend(StorageBackend):
             kwargs["ACL"] = resolved_acl
         try:
             if isinstance(data, bytes):
-                response = self._client.put_object(Bucket=self._bucket, Key=self._key(storage_key), Body=data, **kwargs)
+                response = self._client.put_object(
+                    Bucket=self._bucket, Key=self.resolve_key(storage_key), Body=data, **kwargs
+                )
             elif isinstance(data, Path):
                 with data.open("rb") as fh:
                     response = self._client.put_object(
-                        Bucket=self._bucket, Key=self._key(storage_key), Body=fh, **kwargs
+                        Bucket=self._bucket, Key=self.resolve_key(storage_key), Body=fh, **kwargs
                     )
             else:
-                response = self._client.put_object(Bucket=self._bucket, Key=self._key(storage_key), Body=data, **kwargs)
+                response = self._client.put_object(
+                    Bucket=self._bucket, Key=self.resolve_key(storage_key), Body=data, **kwargs
+                )
         except self._client.exceptions.ClientError as exc:
             raise StorageUploadError(msg=f"Failed to upload '{storage_key}': {exc}") from exc
         obj = self.head(storage_key)
@@ -201,7 +231,7 @@ class S3Backend(StorageBackend):
 
     def download(self, storage_key: str) -> bytes:
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=self._key(storage_key))
+            response = self._client.get_object(Bucket=self._bucket, Key=self.resolve_key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError(msg=f"Object '{storage_key}' does not exist.") from exc
@@ -210,7 +240,7 @@ class S3Backend(StorageBackend):
 
     def stream(self, storage_key: str, chunk_size: int = 1_048_576) -> Iterable[bytes]:
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=self._key(storage_key))
+            response = self._client.get_object(Bucket=self._bucket, Key=self.resolve_key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError(msg=f"Object '{storage_key}' does not exist.") from exc
@@ -225,8 +255,8 @@ class S3Backend(StorageBackend):
         try:
             self._client.copy_object(
                 Bucket=self._bucket,
-                Key=self._key(dest_storage_key),
-                CopySource={"Bucket": self._bucket, "Key": self._key(storage_key)},
+                Key=self.resolve_key(dest_storage_key),
+                CopySource={"Bucket": self._bucket, "Key": self.resolve_key(storage_key)},
             )
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
@@ -280,7 +310,7 @@ class S3Backend(StorageBackend):
 
     def head(self, storage_key: str) -> StorageObject | None:
         try:
-            response = self._client.head_object(Bucket=self._bucket, Key=self._key(storage_key))
+            response = self._client.head_object(Bucket=self._bucket, Key=self.resolve_key(storage_key))
         except self._client.exceptions.ClientError as exc:
             if self._is_not_found(exc):
                 return None
@@ -302,7 +332,7 @@ class S3Backend(StorageBackend):
         exists = self.head(storage_key) is not None
         if not exists:
             return False
-        self._client.delete_object(Bucket=self._bucket, Key=self._key(storage_key))
+        self._client.delete_object(Bucket=self._bucket, Key=self.resolve_key(storage_key))
         return True
 
     def generate_presigned_url(
@@ -330,7 +360,7 @@ class S3Backend(StorageBackend):
         client_method = _METHOD_TO_CLIENT.get(method)
         if client_method is None:
             raise StorageError(msg=f"Unsupported presigned URL method '{method}'. Supported: GET, PUT.")
-        params: dict = {"Bucket": self._bucket, "Key": self._key(storage_key)}
+        params: dict = {"Bucket": self._bucket, "Key": self.resolve_key(storage_key)}
         if mime_type is not None:
             params["ContentType"] = mime_type
         if content_length is not None:
@@ -364,34 +394,50 @@ class S3Backend(StorageBackend):
             headers={name: captured[name] for name in signed},
         )
 
+    def _resolve_public_url(self, storage_key: str) -> str | None:
+        """Return an unsigned public URL when configured, or ``None`` to fall back to presigning."""
+        if self._public_base_url is not None:
+            encoded_key = quote(self.resolve_key(storage_key), safe="/-_.~")
+            return f"{self._public_base_url}/{encoded_key}"
+        if self._settings.allow_unsigned_endpoint_url:
+            return self._plain_url(storage_key)
+        return None
+
     def get_access_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
-        """Return a direct access URL: unsigned for public ACLs, signed otherwise."""
+        """Return a direct access URL: unsigned for public ACLs when configured, signed otherwise."""
         resolved_acl = self._resolve_acl(acl)
         if resolved_acl is not None:
             self._validate_acl(resolved_acl)
         if resolved_acl in _PUBLIC_ACLS:
-            return self._plain_url(storage_key)
+            public_url = self._resolve_public_url(storage_key)
+            if public_url is not None:
+                return public_url
         return self._client.generate_presigned_url(
             "get_object",
-            Params={"Bucket": self._bucket, "Key": self._key(storage_key)},
+            Params={"Bucket": self._bucket, "Key": self.resolve_key(storage_key)},
             ExpiresIn=expires_in,
         )
 
     def get_preview_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
-        """Return an inline preview URL (browser-safe, ``ResponseContentDisposition=inline``).
+        """Return an inline preview URL.
 
-        Unsigned for public ACLs, signed otherwise.
+        Returns an unsigned public URL when the resolved ACL is public and
+        ``public_base_url`` (or ``allow_unsigned_endpoint_url``) is configured;
+        otherwise returns a SigV4 presigned GET URL with
+        ``ResponseContentDisposition=inline``.
         """
         resolved_acl = self._resolve_acl(acl)
         if resolved_acl is not None:
             self._validate_acl(resolved_acl)
         if resolved_acl in _PUBLIC_ACLS:
-            return f"{self._plain_url(storage_key)}?response-content-disposition=inline"
+            public_url = self._resolve_public_url(storage_key)
+            if public_url is not None:
+                return public_url
         return self._client.generate_presigned_url(
             "get_object",
             Params={
                 "Bucket": self._bucket,
-                "Key": self._key(storage_key),
+                "Key": self.resolve_key(storage_key),
                 "ResponseContentDisposition": "inline",
             },
             ExpiresIn=expires_in,
@@ -400,7 +446,7 @@ class S3Backend(StorageBackend):
     def _plain_url(self, storage_key: str) -> str:
         """Unsigned URL against the configured endpoint, honoring ``addressing_style``."""
         endpoint = self._client.meta.endpoint_url.rstrip("/")
-        key = self._key(storage_key)
+        key = quote(self.resolve_key(storage_key), safe="/-_.~")
         if self._settings.addressing_style == "virtual":
             scheme, _, host = endpoint.partition("://")
             return f"{scheme}://{self._bucket}.{host}/{key}"
