@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (Storage Backend Protocol):** Added `resolve_key(storage_key: str) -> str` to the runtime-checkable `StorageBackend` protocol. **Migration**: custom third-party backends checked by `ProviderCatalog.create()` must implement `resolve_key(self, storage_key: str) -> str` returning the backend's physical object key (or `storage_key` directly when no prefix mapping applies).
 - **Breaking (Storage S3):** Removed `S3StorageSettings.cdn_base_url` (`STORAGE_S3_CDN_BASE_URL`) and `StorageService._rewrite_with_cdn`. `endpoint_url` is now used only for boto3 API calls and SigV4 presigned URLs, while `public_base_url` is used only for unsigned URLs of `public-read` / `public-read-write` objects (formatted as `{public_base_url}/{resolved_key}` without `/{bucket}/` and independent of `addressing_style`). Public ACL URLs without `public_base_url` now fall back to SigV4 presigned GET URLs instead of bare endpoint URLs, and unsigned public preview URLs no longer append `?response-content-disposition=inline`. **Migration**: rename `STORAGE_S3_CDN_BASE_URL` / `cdn_base_url` to `STORAGE_S3_PUBLIC_BASE_URL` / `public_base_url` for public domains; private/unset ACL URLs now always stay on `endpoint_url`. Set `STORAGE_S3_ALLOW_UNSIGNED_ENDPOINT_URL=true` if a legacy bucket requires unsigned bare-endpoint URLs without `public_base_url`.
 
 ## [0.4.7] - 2026-12-20

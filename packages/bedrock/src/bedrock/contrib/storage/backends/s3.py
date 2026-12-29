@@ -120,8 +120,12 @@ class S3Backend(StorageBackend):
             if (
                 parsed_public.scheme not in ("http", "https")
                 or not parsed_public.netloc
+                or parsed_public.params
                 or parsed_public.query
                 or parsed_public.fragment
+                or "?" in raw_public_base
+                or "#" in raw_public_base
+                or ";" in raw_public_base
             ):
                 raise StorageConnectionError(
                     msg=(

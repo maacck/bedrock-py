@@ -577,13 +577,29 @@ def test_allow_unsigned_endpoint_url_fallback(moto_server: str) -> None:
 def test_public_base_url_validation_and_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     """public_base_url is validated at configure() and env vars bind to S3StorageSettings."""
     empty = StorageService()
-    backend = empty.configure("s3", settings=S3StorageSettings(bucket_name=_BUCKET, public_base_url="   "))
+    backend = empty.configure(
+        "s3",
+        settings=S3StorageSettings(
+            bucket_name=_BUCKET,
+            access_key_id=_AWS_ACCESS_KEY_ID,
+            secret_access_key=_AWS_SECRET_ACCESS_KEY,
+            public_base_url="   ",
+        ),
+    )
     try:
         assert backend._public_base_url is None  # type: ignore[attr-defined]
     finally:
         empty.close()
 
-    for bad_url in ("assets.admonix.cloud", "ftp://assets.admonix.cloud", "https://x.com?a=1", "https://x.com#frag"):
+    for bad_url in (
+        "assets.admonix.cloud",
+        "ftp://assets.admonix.cloud",
+        "https://x.com?a=1",
+        "https://x.com#frag",
+        "https://x.com?",
+        "https://x.com#",
+        "https://x.com;p=1",
+    ):
         with pytest.raises(StorageConnectionError, match="public_base_url"):
             StorageService().configure("s3", settings=S3StorageSettings(bucket_name=_BUCKET, public_base_url=bad_url))
 
