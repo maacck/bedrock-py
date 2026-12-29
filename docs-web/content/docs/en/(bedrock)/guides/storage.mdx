@@ -1,6 +1,6 @@
 ---
 title: Storage
-description: File storage with pluggable backends — local folder and S3-compatible, with upload/download/stream/move/list/head/exists/delete/copy, signed/access/preview URLs, ACL and CDN support
+description: File storage with pluggable backends — local folder and S3-compatible, with upload/download/stream/move/list/head/exists/delete/copy, signed/access/preview URLs, ACL and separated public base URL support
 ---
 
 Bedrock ships a first-party storage system with pluggable backends: a local filesystem backend and an S3-compatible backend. The whole subsystem lives under `bedrock.contrib.storage`.
@@ -82,9 +82,10 @@ storage.upload(
 | `STORAGE_S3_ACCESS_KEY_ID` | unset | Access key ID |
 | `STORAGE_S3_SECRET_ACCESS_KEY` | unset | Secret access key |
 | `STORAGE_S3_SESSION_TOKEN` | unset | Session token |
-| `STORAGE_S3_ENDPOINT_URL` | unset | Custom endpoint (MinIO, etc.) |
+| `STORAGE_S3_ENDPOINT_URL` | unset | S3 API endpoint for boto3 calls and SigV4 presigned URLs (MinIO, R2, etc.) |
 | `STORAGE_S3_DEFAULT_ACL` | unset | Bucket-level default canned ACL |
-| `STORAGE_S3_CDN_BASE_URL` | unset | CDN origin for access/preview URL host rewriting |
+| `STORAGE_S3_PUBLIC_BASE_URL` | unset | Public origin (e.g. `https://assets.example.com`) for unsigned URLs of public ACL objects only |
+| `STORAGE_S3_ALLOW_UNSIGNED_ENDPOINT_URL` | `"false"` | Allow unsigned bare-endpoint URLs for public ACLs when `STORAGE_S3_PUBLIC_BASE_URL` is unset (legacy AWS/COS buckets) |
 | `STORAGE_S3_PATH_PREFIX` | `""` | Key prefix all objects live under (e.g. `media/prod`); callers' keys exclude it |
 | `STORAGE_S3_ADDRESSING_STYLE` | `"auto"` | `auto`, `path`, or `virtual` (virtual-hosted needs a DNS-compatible bucket name) |
 | `STORAGE_S3_SIGNATURE_VERSION` | `"s3v4"` | `s3v4` or `s3` (legacy SigV2) |
@@ -129,10 +130,11 @@ The `storage` singleton is a `StorageService` instance. All access goes through 
 | `storage.head()` | `head(storage_key) → StorageObject \| None` | Object metadata, or `None` when it does not exist |
 | `storage.exists()` | `exists(storage_key) → bool` | `True` when the object exists |
 | `storage.delete()` | `delete(storage_key) → bool` | Delete the object; `True` when it existed |
+| `storage.resolve_key()` | `resolve_key(storage_key) → str` | Return the backend's physical object key for a normalized key (includes S3 `path_prefix`) |
 | `storage.generate_presigned_url()` | `generate_presigned_url(storage_key, method="GET", expires_in=3600, *, mime_type=None, content_length=None, checksum_sha256=None, provider_headers=None) → StoragePresignedUrl` | Presigned request for `method` (`GET`/`PUT`), optionally signing upload conditions |
 | `storage.get_signed_url()` | `get_signed_url(storage_key, method="GET", expires_in=3600) → str` | **Deprecated** — use `generate_presigned_url()` |
-| `storage.get_access_url()` | `get_access_url(storage_key, acl=None, expires_in=3600) → str` | Direct download URL (CDN-rewritten when configured) |
-| `storage.get_preview_url()` | `get_preview_url(storage_key, acl=None, expires_in=3600) → str` | Inline preview URL (CDN-rewritten when configured) |
+| `storage.get_access_url()` | `get_access_url(storage_key, acl=None, expires_in=3600) → str` | Direct download URL (`public_base_url` for public ACLs; SigV4 presigned GET otherwise) |
+| `storage.get_preview_url()` | `get_preview_url(storage_key, acl=None, expires_in=3600) → str` | Inline preview URL (`public_base_url` for public ACLs; SigV4 presigned GET with `inline` disposition otherwise) |
 | `storage.close()` | `close() → None` | Close the current backend and every backend that `configure()` replaced, then unconfigure. A backend whose `close()` fails stays tracked and is retried by the next call; failures raise `StorageCloseError` after every backend was attempted |
 
 ### Listing
@@ -162,41 +164,55 @@ while page.truncated:
 - `provider_metadata` — opaque backend-specific string dict. Keys are lowercase by convention (S3 lowercases metadata keys on the wire; the local backend preserves them as-is).
 - `acl` — AWS canned ACL (S3 only; the local backend accepts and ignores it). Never reported by `head()`.
 
-## URLs and CDN Rewriting
+## URLs and Public Base URL
+
+S3 separates its API endpoint from its public delivery domain:
+
+- `endpoint_url` (`STORAGE_S3_ENDPOINT_URL`) — used **only** for boto3 API calls and SigV4 presigned URLs (`PUT` uploads and private/fallback `GET` downloads).
+- `public_base_url` (`STORAGE_S3_PUBLIC_BASE_URL`) — used **only** for unsigned URLs of public ACL objects (`public-read`, `public-read-write`). Never used for API calls or presigned URLs, and no host rewriting happens in `StorageService`.
 
 S3 can hand out three kinds of URLs:
 
 - `get_access_url()` — a direct download URL.
-- `get_preview_url()` — an inline preview URL (browser-safe, `ResponseContentDisposition=inline`), for embedding in `<img>`/`<video>` and similar.
+- `get_preview_url()` — an inline preview URL (signed with `ResponseContentDisposition=inline` unless served as an unsigned public URL).
 - `generate_presigned_url()` — a raw presigned request for a specific method (see [Presigned Requests](#presigned-requests)).
 
-The `acl` switch on the access/preview helpers decides whether the URL is signed: explicit `acl=` parameter, else the bucket-level `STORAGE_S3_DEFAULT_ACL`, else none. Only public resolved ACLs (`public-read`, `public-read-write`) yield unsigned URLs; everything else (including `private`) is presigned.
+The `acl` switch on the access/preview helpers decides the branch: explicit `acl=` parameter, else the bucket-level `STORAGE_S3_DEFAULT_ACL`, else none.
+
+- **Public ACL (`public-read` / `public-read-write`)**:
+  - If `public_base_url` is set → returns `{public_base_url.rstrip("/")}/{resolved_key}` (URL-encoded, automatically includes `path_prefix`, never includes `/{bucket}/`, and is independent of `addressing_style`).
+  - If `public_base_url` is unset and `allow_unsigned_endpoint_url=True` → returns the unsigned bare-endpoint URL honoring `addressing_style` (for legacy AWS/COS buckets).
+  - Otherwise (default) → falls back to a SigV4 presigned `GET` URL against `endpoint_url`.
+- **Private or unset ACL** (including non-public canned ACLs such as `authenticated-read`):
+  - Always returns a SigV4 presigned `GET` URL against `endpoint_url`, never rewritten to `public_base_url`.
 
 <Callout type="warning">
-Pass a public `acl` to the URL helpers only for objects that are actually public — the resulting URL is unsigned and anonymously readable.
+Pass a public `acl` to the URL helpers only for objects that are actually public — when `public_base_url` (or `allow_unsigned_endpoint_url`) is configured, the resulting URL is unsigned and anonymously readable.
 </Callout>
-
-The CDN origin is configured on the S3 backend's settings — `S3StorageSettings(cdn_base_url=...)` or the `STORAGE_S3_CDN_BASE_URL` env var — not as a `configure()` argument. Rewriting is a service-level behavior that reads the CDN origin from the active backend's settings: when set, the hosts of `get_access_url()` / `get_preview_url()` results are rewritten to it — signed or unsigned — with the query string preserved. `generate_presigned_url()` is **never** rewritten.
 
 ```python
 storage.configure(
     "s3",
-    settings=S3StorageSettings(bucket_name="my-bucket", cdn_base_url="https://cdn.example.com"),
+    settings=S3StorageSettings(
+        bucket_name="my-bucket",
+        endpoint_url="https://account-id.r2.cloudflarestorage.com",
+        public_base_url="https://assets.example.com",
+        path_prefix="media/prod",
+    ),
 )
 
-storage.get_access_url("media/avatar/a1.png", acl="public-read")
-# https://cdn.example.com/my-bucket/media/avatar/a1.png  (unsigned, host rewritten)
+storage.resolve_key("/avatar/a1.png")
+# "media/prod/avatar/a1.png"
 
-storage.get_access_url("media/avatar/a1.png")
-# https://cdn.example.com/my-bucket/media/avatar/a1.png?X-Amz-...  (signed, host rewritten)
+storage.get_access_url("avatar/a1.png", acl="public-read")
+# "https://assets.example.com/media/prod/avatar/a1.png"  (unsigned, no bucket segment)
 
-storage.generate_presigned_url("media/avatar/a1.png").endpoint
-# https://my-bucket.s3.amazonaws.com/media/avatar/a1.png  (never rewritten)
+storage.get_access_url("avatar/a1.png")
+# "https://account-id.r2.cloudflarestorage.com/my-bucket/media/prod/avatar/a1.png?X-Amz-..."  (signed)
+
+storage.generate_presigned_url("avatar/a1.png", method="PUT").endpoint
+# "https://account-id.r2.cloudflarestorage.com/my-bucket/media/prod/avatar/a1.png"  (always API endpoint)
 ```
-
-<Callout type="warning">
-The CDN must forward the query string and route requests to the S3 origin in a way compatible with the signature, including the origin `Host` header. Configure the proxy or distribution for the actual bucket endpoint and signing scheme.
-</Callout>
 
 The local backend has no URL operations: all three raise `StorageUrlUnsupportedError`. Build URLs in your application instead.
 
@@ -278,7 +294,7 @@ normalize_storage_key("a/../b")                 # raises StorageKeyError
 normalize_storage_key("")                       # raises StorageKeyError
 ```
 
-The service strips leading slashes before delegation. The local backend additionally verifies that every resolved path stays inside its root directory, rejecting escape attempts such as backslashes and `..` segments with `StorageKeyError`.
+The service strips leading slashes before delegation. To inspect the backend's physical object key (for example, including `STORAGE_S3_PATH_PREFIX` on S3), call `storage.resolve_key(storage_key)`. The local backend additionally verifies that every resolved path stays inside its root directory, rejecting escape attempts such as backslashes and `..` segments with `StorageKeyError`.
 
 ## Exception Hierarchy
 

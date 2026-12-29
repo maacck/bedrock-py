@@ -1,6 +1,6 @@
 # Bedrock Storage
 
-Unified file/object storage with pluggable backends: a local filesystem backend (atomic writes, path-traversal containment) and an S3-compatible backend (canned ACLs, SigV4 presigned URLs, CDN rewriting). Configure a backend before use.
+Unified file/object storage with pluggable backends: a local filesystem backend (atomic writes, path-traversal containment) and an S3-compatible backend (canned ACLs, SigV4 presigned URLs, separated public base URL). Configure a backend before use.
 
 ## Quick Reference
 
@@ -27,9 +27,10 @@ storage.configure("s3", settings=S3StorageSettings(bucket_name="my-bucket"))  # 
 - `download(key)` / `stream(key, chunk_size=...)`.
 - `move(key, dest)` / `copy(key, dest)` / `delete(key)` / `exists(key)` / `head(key)`.
 - `list(prefix=None, limit=None, continuation_token=None)` — immediate children; cursor-paginated.
+- `resolve_key(key)` — return the active backend's physical object key for a normalized key (includes S3 `path_prefix`).
 - `generate_presigned_url(key, method="GET", expires_in=3600, *, mime_type=None, content_length=None, checksum_sha256=None, provider_headers=None)` → `StoragePresignedUrl(method, endpoint, query_params, headers)` — GET/PUT only; upload conditions are PUT-only and signed; the client must send every returned header unchanged. `checksum_sha256` is base64 of the raw digest (hex rejected); S3 maps it to `x-amz-checksum-sha256`. `provider_headers` are signed verbatim (e.g. `x-amz-checksum-type`).
 - `get_signed_url(key, method="GET", expires_in=3600)` — **deprecated** (`DeprecationWarning`); use `generate_presigned_url`.
-- `get_access_url(key, acl=None)` / `get_preview_url(key, acl=None)` — unsigned for public ACLs, signed otherwise; rewritten through the CDN when configured.
+- `get_access_url(key, acl=None, expires_in=3600)` / `get_preview_url(key, acl=None, expires_in=3600)` — for public ACLs (`public-read` / `public-read-write`), returns `{public_base_url}/{resolved_key}` (no `/{bucket}/`, independent of `addressing_style`), falling back to a SigV4 presigned GET unless `allow_unsigned_endpoint_url=True`. Non-public or unset ACLs always return a SigV4 presigned GET against `endpoint_url`.
 
 Every key is normalized: leading/trailing `/` stripped and `..` segments rejected (`StorageKeyError`).
 
@@ -46,7 +47,7 @@ Settings: `base_dir` (`./storage`), `create_dir` (`true`). Writes are atomic (tm
 
 ### S3
 
-Settings: `bucket_name` (required), `region_name`, `access_key_id`, `secret_access_key`, `session_token`, `endpoint_url`, `default_acl`, `cdn_base_url`. Explicit ACLs are validated against AWS canned ACLs; presigned URLs use SigV4.
+Settings: `bucket_name` (required), `region_name`, `access_key_id`, `secret_access_key`, `session_token`, `endpoint_url` (API calls and SigV4 presigned URLs), `default_acl`, `public_base_url` (unsigned URLs for public ACLs only), `allow_unsigned_endpoint_url` (`false` by default; enables legacy bare-endpoint public URLs when `public_base_url` is unset), `path_prefix`, `addressing_style` (`"auto"`), `signature_version` (`"s3v4"`). Explicit ACLs are validated against AWS canned ACLs; presigned URLs use SigV4.
 
 ## Custom Backend Registration
 

@@ -77,6 +77,15 @@ class StorageBackend(Protocol):
         """Delete an object; return ``True`` when it existed."""
         ...
 
+    def resolve_key(self, storage_key: str) -> str:
+        """Return the backend's physical object key for a normalized ``storage_key``.
+
+        For backends with a configured key prefix (such as S3 ``path_prefix``),
+        this includes the prefix. For backends without prefix mapping, this
+        returns ``storage_key`` after any backend-level containment checks.
+        """
+        ...
+
     def generate_presigned_url(
         self,
         storage_key: str,
@@ -108,16 +117,20 @@ class StorageBackend(Protocol):
     def get_access_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
         """Return a direct access (download) URL.
 
-        Signed unless the resolved ACL is public (``public-read`` /
-        ``public-read-write``). CDN-rewritten by the service when configured.
+        Public ACLs (``public-read`` / ``public-read-write``) return an
+        unsigned public URL when the backend has a public base URL (or an
+        explicit unsigned-endpoint fallback) configured, and fall back to a
+        signed URL otherwise. Non-public or unset ACLs always return a signed
+        URL.
         """
         ...
 
     def get_preview_url(self, storage_key: str, acl: str | None = None, expires_in: int = 3600) -> str:
-        """Return an inline preview URL (browser-safe, ``ResponseContentDisposition=inline``).
+        """Return an inline preview URL.
 
-        Signed unless the resolved ACL is public. CDN-rewritten by the service
-        when configured.
+        Returns a signed URL with ``ResponseContentDisposition=inline`` unless
+        the resolved ACL is public (``public-read`` / ``public-read-write``)
+        and an unsigned public URL is configured.
         """
         ...
 

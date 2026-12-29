@@ -1,6 +1,6 @@
 ---
 title: 存储
-description: 带可插拔后端的文件存储——本地文件夹与 S3 兼容，支持 upload/download/stream/move/list/head/exists/delete/copy、签名/访问/预览 URL、ACL 与 CDN
+description: 带可插拔后端的文件存储——本地文件夹与 S3 兼容，支持 upload/download/stream/move/list/head/exists/delete/copy、签名/访问/预览 URL、ACL 以及独立的 Public Base URL
 ---
 
 Bedrock 内置了一套官方文件存储系统，支持可插拔后端：本地文件系统后端与 S3 兼容后端。整个子系统位于 `bedrock.contrib.storage` 下。
@@ -82,9 +82,10 @@ storage.upload(
 | `STORAGE_S3_ACCESS_KEY_ID` | 未设置 | 访问密钥 ID |
 | `STORAGE_S3_SECRET_ACCESS_KEY` | 未设置 | 秘密访问密钥 |
 | `STORAGE_S3_SESSION_TOKEN` | 未设置 | 会话令牌 |
-| `STORAGE_S3_ENDPOINT_URL` | 未设置 | 自定义端点（MinIO 等） |
+| `STORAGE_S3_ENDPOINT_URL` | 未设置 | 用于 boto3 API 调用与 SigV4 预签名 URL 的 S3 API 端点（MinIO、R2 等） |
 | `STORAGE_S3_DEFAULT_ACL` | 未设置 | 桶级别的默认 canned ACL |
-| `STORAGE_S3_CDN_BASE_URL` | 未设置 | 用于访问/预览 URL host 重写的 CDN 源站 |
+| `STORAGE_S3_PUBLIC_BASE_URL` | 未设置 | 仅用于公开 ACL 对象的无签名公网源站（如 `https://assets.example.com`） |
+| `STORAGE_S3_ALLOW_UNSIGNED_ENDPOINT_URL` | `"false"` | 当未设置 `STORAGE_S3_PUBLIC_BASE_URL` 时，允许公开 ACL 回退使用裸端点无签名 URL（旧版 AWS/COS 桶） |
 | `STORAGE_S3_PATH_PREFIX` | `""` | 所有对象所在的 key 前缀（如 `media/prod`）；调用方的 key 不含该前缀 |
 | `STORAGE_S3_ADDRESSING_STYLE` | `"auto"` | `auto`、`path` 或 `virtual`（virtual-hosted 要求 bucket 名符合 DNS 规范） |
 | `STORAGE_S3_SIGNATURE_VERSION` | `"s3v4"` | `s3v4` 或 `s3`（旧版 SigV2） |
@@ -129,10 +130,11 @@ def on_load(*, app) -> None:
 | `storage.head()` | `head(storage_key) → StorageObject \| None` | 对象元数据，不存在时返回 `None` |
 | `storage.exists()` | `exists(storage_key) → bool` | 对象存在时返回 `True` |
 | `storage.delete()` | `delete(storage_key) → bool` | 删除对象；存在时返回 `True` |
+| `storage.resolve_key()` | `resolve_key(storage_key) → str` | 返回规范化键在当前后端的物理对象键（S3 上包含 `path_prefix`） |
 | `storage.generate_presigned_url()` | `generate_presigned_url(storage_key, method="GET", expires_in=3600, *, mime_type=None, content_length=None, checksum_sha256=None, provider_headers=None) → StoragePresignedUrl` | 指定 `method`（`GET`/`PUT`）的预签名请求，可签入上传条件 |
 | `storage.get_signed_url()` | `get_signed_url(storage_key, method="GET", expires_in=3600) → str` | **已弃用**——请改用 `generate_presigned_url()` |
-| `storage.get_access_url()` | `get_access_url(storage_key, acl=None, expires_in=3600) → str` | 直接下载 URL（配置 CDN 时会被重写） |
-| `storage.get_preview_url()` | `get_preview_url(storage_key, acl=None, expires_in=3600) → str` | 内联预览 URL（配置 CDN 时会被重写） |
+| `storage.get_access_url()` | `get_access_url(storage_key, acl=None, expires_in=3600) → str` | 直接下载 URL（公开 ACL 使用 `public_base_url`，否则为 SigV4 预签名 GET） |
+| `storage.get_preview_url()` | `get_preview_url(storage_key, acl=None, expires_in=3600) → str` | 内联预览 URL（公开 ACL 使用 `public_base_url`，否则为带 `inline` 处置的 SigV4 预签名 GET） |
 | `storage.close()` | `close() → None` | 关闭当前后端以及被 `configure()` 替换掉的所有后端，然后回到未配置状态。`close()` 失败的后端会继续保留，下次调用时重试；所有后端都尝试过之后，若有失败则抛出 `StorageCloseError` |
 
 ### 列出对象
@@ -162,41 +164,55 @@ while page.truncated:
 - `provider_metadata`——不透明的后端相关字符串字典。按约定键名使用小写（S3 会在传输时将元数据键名转为小写；本地后端原样保留）。
 - `acl`——AWS canned ACL（仅 S3；本地后端接受但忽略）。`head()` 永不报告 ACL。
 
-## URL 与 CDN 重写
+## URL 与 Public Base URL
+
+S3 将 API 端点与公网访问域名明确拆开：
+
+- `endpoint_url`（`STORAGE_S3_ENDPOINT_URL`）——**仅**用于 boto3 API 调用与 SigV4 预签名 URL（`PUT` 上传、私有/回退 `GET` 下载）。
+- `public_base_url`（`STORAGE_S3_PUBLIC_BASE_URL`）——**仅**用于公开 ACL（`public-read`、`public-read-write`）对象的公网无签名 URL。绝不用于 API 调用或预签名 URL，`StorageService` 层也不再执行 host 重写。
 
 S3 可以提供三种 URL：
 
 - `get_access_url()`——直接下载 URL。
-- `get_preview_url()`——内联预览 URL（浏览器安全，`ResponseContentDisposition=inline`），用于 `<img>`/`<video>` 等嵌入场景。
+- `get_preview_url()`——内联预览 URL（非公网无签名 URL 时带 `ResponseContentDisposition=inline` 签名）。
 - `generate_presigned_url()`——针对特定方法的原始预签名请求（见[预签名请求](#预签名请求)）。
 
-访问/预览助手上的 `acl` 开关决定 URL 是否签名：显式 `acl=` 参数，否则使用桶级别的 `STORAGE_S3_DEFAULT_ACL`，否则不解析 ACL。只有解析为公开 ACL（`public-read`、`public-read-write`）时才生成未签名 URL；其他一切情况（包括 `private`）都生成预签名 URL。
+访问/预览助手上的 `acl` 开关决定分支：显式 `acl=` 参数，否则使用桶级别的 `STORAGE_S3_DEFAULT_ACL`，否则不解析 ACL。
+
+- **公开 ACL（`public-read` / `public-read-write`）**：
+  - 若配置了 `public_base_url` → 返回 `{public_base_url.rstrip("/")}/{resolved_key}`（URL 编码，自动带 `path_prefix`，绝不带 `/{bucket}/`，不受 `addressing_style` 影响）。
+  - 若未配置 `public_base_url` 且 `allow_unsigned_endpoint_url=True` → 按 `addressing_style` 返回裸端点无签名 URL（供旧版 AWS/COS 桶使用）。
+  - 其他情况（默认）→ 回退返回 `endpoint_url` 的 SigV4 预签名 `GET` URL。
+- **私有或未设置 ACL**（包括 `authenticated-read` 等非公开 canned ACL）：
+  - 始终返回 `endpoint_url` 的 SigV4 预签名 `GET` URL，绝不会被改写到 `public_base_url`。
 
 <Callout type="warning">
-只有对真正公开的对象才向 URL 助手传入公开 `acl`——生成的 URL 未签名，可被匿名读取。
+只有对真正公开的对象才向 URL 助手传入公开 `acl`——当配置了 `public_base_url`（或 `allow_unsigned_endpoint_url`）时，生成的 URL 未签名，可被匿名读取。
 </Callout>
-
-CDN 源站配置在 S3 后端的设置上——`S3StorageSettings(cdn_base_url=...)` 或 `STORAGE_S3_CDN_BASE_URL` 环境变量——而不是 `configure()` 的参数。重写是服务层行为，从当前后端的设置中读取 CDN 源站：配置后，`get_access_url()` / `get_preview_url()` 结果的 host 会被重写到 CDN——无论签名与否——查询字符串保持不变。`generate_presigned_url()` **永不**被重写。
 
 ```python
 storage.configure(
     "s3",
-    settings=S3StorageSettings(bucket_name="my-bucket", cdn_base_url="https://cdn.example.com"),
+    settings=S3StorageSettings(
+        bucket_name="my-bucket",
+        endpoint_url="https://account-id.r2.cloudflarestorage.com",
+        public_base_url="https://assets.example.com",
+        path_prefix="media/prod",
+    ),
 )
 
-storage.get_access_url("media/avatar/a1.png", acl="public-read")
-# https://cdn.example.com/my-bucket/media/avatar/a1.png  （未签名，host 已重写）
+storage.resolve_key("/avatar/a1.png")
+# "media/prod/avatar/a1.png"
 
-storage.get_access_url("media/avatar/a1.png")
-# https://cdn.example.com/my-bucket/media/avatar/a1.png?X-Amz-...  （签名，host 已重写）
+storage.get_access_url("avatar/a1.png", acl="public-read")
+# "https://assets.example.com/media/prod/avatar/a1.png"  （无签名，不含 bucket 段）
 
-storage.generate_presigned_url("media/avatar/a1.png").endpoint
-# https://my-bucket.s3.amazonaws.com/media/avatar/a1.png  （永不重写）
+storage.get_access_url("avatar/a1.png")
+# "https://account-id.r2.cloudflarestorage.com/my-bucket/media/prod/avatar/a1.png?X-Amz-..."  （签名）
+
+storage.generate_presigned_url("avatar/a1.png", method="PUT").endpoint
+# "https://account-id.r2.cloudflarestorage.com/my-bucket/media/prod/avatar/a1.png"  （始终为 API 端点）
 ```
-
-<Callout type="warning">
-CDN 必须转发查询字符串，并以与签名兼容的方式将请求路由到 S3 源站，包括源站 `Host` 头。请根据实际桶端点和签名方式配置代理或分发。
-</Callout>
 
 本地后端没有 URL 操作：三种 URL 方法都会抛出 `StorageUrlUnsupportedError`。请在应用层构建 URL。
 
@@ -278,7 +294,7 @@ normalize_storage_key("a/../b")                 # 抛出 StorageKeyError
 normalize_storage_key("")                       # 抛出 StorageKeyError
 ```
 
-服务在委派前会去除开头的斜杠。本地后端还会校验每个解析后的路径都位于根目录之内，对反斜杠和 `..` 段等越界尝试抛出 `StorageKeyError`。
+服务在委派前会去除开头的斜杠。如需获取后端的物理对象键（例如 S3 上包含 `STORAGE_S3_PATH_PREFIX`），请调用 `storage.resolve_key(storage_key)`。本地后端还会校验每个解析后的路径都位于根目录之内，对反斜杠和 `..` 段等越界尝试抛出 `StorageKeyError`。
 
 ## 异常层级
 
