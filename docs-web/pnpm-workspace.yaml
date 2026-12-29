@@ -22,3 +22,6 @@ overrides:
   body-parser: ^2.4.0
   # @node-minify/core (via @opennextjs/aws) pins glob to exactly 10.3.3; 10.5.x is the patched, same-major line.
   glob@10.3.3: ^10.5.0
+  vite: ^8.3.7
+  parse5: ^8.1.1
+  es-toolkit: ^1.53.1
